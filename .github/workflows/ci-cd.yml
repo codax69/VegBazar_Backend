@@ -73,6 +73,8 @@ jobs:
           VPS_USER: ${{ secrets.VPS_USER || secrets.VPS_USERNAME }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           if [[ -z "${VPS_HOST:-}" || ! "${VPS_HOST:-}" =~ [^[:space:]] ]]; then
@@ -125,6 +127,21 @@ jobs:
             -o StrictHostKeyChecking=yes
           )
           destination="$VPS_USER@$VPS_HOST"
+          remote_deploy_script='
+          set -euo pipefail
+          ghcr_username="$1"
+          commit_sha="$2"
+          docker_config="$(mktemp -d)"
+          cleanup_docker_config() {
+            rm -rf "$docker_config"
+          }
+          trap cleanup_docker_config EXIT
+          export DOCKER_CONFIG="$docker_config"
+          IFS= read -r ghcr_token
+          printf "%s\n" "$ghcr_token" | docker login ghcr.io --username "$ghcr_username" --password-stdin
+          unset ghcr_token
+          bash /opt/apps/vegbazar/backend/deploy.sh deploy "$commit_sha"
+          '
           ssh "${ssh_options[@]}" "$destination" \
             "mkdir -p /opt/apps/vegbazar/backend 2>/dev/null || true
              if [ ! -w /opt/apps/vegbazar/backend ]; then
@@ -138,5 +155,5 @@ jobs:
              rm -f /opt/apps/vegbazar/backend/docker-compose.yml /opt/apps/vegbazar/backend/deploy.sh 2>/dev/null || true"
           scp "${scp_options[@]}" docker-compose.yml deploy.sh \
             "$destination:/opt/apps/vegbazar/backend/"
-          ssh "${ssh_options[@]}" "$destination" \
-            "chmod 750 /opt/apps/vegbazar/backend/deploy.sh && bash /opt/apps/vegbazar/backend/deploy.sh deploy $GITHUB_SHA"
+          printf '%s\n' "$GHCR_TOKEN" | ssh "${ssh_options[@]}" "$destination" \
+            "bash -c '$remote_deploy_script' _ '$GHCR_USERNAME' '$GITHUB_SHA'"
