@@ -25,7 +25,7 @@ const allowedOrigins = [
 
 const app = express();
 app.disable("x-powered-by");
-
+app.set("trust proxy", 1);
 /* ================= CORE MIDDLEWARE ================= */
 app.use(compression());
 app.use(json({ limit: "2mb" }));
