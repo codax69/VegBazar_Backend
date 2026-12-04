@@ -332,26 +332,18 @@ const generateUniqueOrderId = async (retries = CONFIG.orderIdRetries) => {
 
   for (let i = 0; i < retries; i++) {
     try {
-      const lastOrder = await Order.findOne(
-        { orderId: { $regex: `^${cacheKey}` } },
-        { orderId: 1 }
-      )
-        .sort({ orderId: -1 })
-        .lean();
-
-      const sequence = lastOrder ? parseInt(lastOrder.orderId.slice(-3)) + 1 : 1;
-      const jitter = Math.floor(Math.random() * 3);
-      const orderId = `${cacheKey}${String(sequence + jitter).padStart(3, "0")}`;
+      const suffix = `${String(Date.now()).slice(-3)}${crypto.randomInt(100, 1000)}`;
+      const orderId = `${cacheKey}${suffix}`;
 
       if (!(await Order.exists({ orderId }))) return orderId;
     } catch (error) {
       if (i === retries - 1) {
         const timestamp = Date.now().toString().slice(-9);
-        const random = Math.floor(Math.random() * 1000).toString().padStart(3, "0");
+        const random = crypto.randomInt(100, 1000);
         return `ORD${timestamp}${random}`;
       }
-      await new Promise((r) => setTimeout(r, 50 << i));
     }
+    await new Promise((r) => setTimeout(r, 10 << i));
   }
   throw new Error("Failed to generate order ID");
 };
@@ -777,17 +769,70 @@ const cleanOrderData = (data) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
+// TRANSACTION & ORDER CREATION HELPERS — transient/duplicate safe
+// ─────────────────────────────────────────────────────────────────────────────
+const isTransientTransactionError = (err) =>
+  Boolean(
+    err?.errorLabels?.includes?.("TransientTransactionError") ||
+      err?.code === 251 ||
+      err?.code === 112,
+  );
+
+const isDuplicateOrderIdError = (err) =>
+  err?.code === 11000 &&
+  (!err?.keyPattern || Boolean(err.keyPattern.orderId));
+
+const runWithTransactionRetry = async (
+  fn,
+  { maxAttempts = 3, retryDuplicateOrderId = false } = {},
+) => {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const session = await mongoose.startSession();
+    session.startTransaction();
+    try {
+      const result = await fn(session, attempt);
+      await session.commitTransaction();
+      return result;
+    } catch (err) {
+      try {
+        if (session.inTransaction()) {
+          await session.abortTransaction();
+        }
+      } catch {
+        // Transaction may already be aborted on the server
+      }
+
+      const canRetry =
+        attempt < maxAttempts - 1 &&
+        (isTransientTransactionError(err) ||
+          (retryDuplicateOrderId && isDuplicateOrderIdError(err)));
+
+      if (canRetry) {
+        await new Promise((r) => setTimeout(r, 50 << attempt));
+        continue;
+      }
+      throw err;
+    } finally {
+      await session.endSession();
+    }
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
 // ORDER CREATION WITH RETRY — duplicate orderId safe
 // ─────────────────────────────────────────────────────────────────────────────
 const createOrderWithRetry = async (data, maxRetries = CONFIG.orderIdRetries, session = null) => {
-  for (let i = 0; i < maxRetries; i++) {
+  const inTransaction = Boolean(session?.inTransaction?.());
+  const attempts = inTransaction ? 1 : maxRetries;
+
+  for (let i = 0; i < attempts; i++) {
     try {
-      const orderId = data.orderId || (await generateUniqueOrderId());
+      const orderId = i === 0 && data.orderId ? data.orderId : await generateUniqueOrderId();
       const cleanedData = cleanOrderData({ ...data, orderId });
       const order = await Order.create([cleanedData], { session });
       return { order: order[0], orderId };
     } catch (err) {
-      if (err.code === 11000 && i < maxRetries - 1) {
+      if (!inTransaction && isDuplicateOrderIdError(err) && i < attempts - 1) {
         await new Promise((r) => setTimeout(r, 50 << i));
         continue;
       }
@@ -802,14 +847,21 @@ const createOrderWithRetry = async (data, maxRetries = CONFIG.orderIdRetries, se
       if (err.code === 121 && err.errInfo)
         console.error("MongoDB $jsonSchema validation:", JSON.stringify(err.errInfo, null, 2));
 
+      let wrappedError;
       if (err.name === "ValidationError")
-        throw new Error("Order validation failed. Please check your order details.");
+        wrappedError = new Error("Order validation failed. Please check your order details.");
       else if (err.code === 11000)
-        throw new Error("Duplicate order detected. Please try again.");
+        wrappedError = new Error("Duplicate order detected. Please try again.");
       else if (err.code === 121)
-        throw new Error("Order validation failed. Please try again or contact support.");
+        wrappedError = new Error("Order validation failed. Please try again or contact support.");
       else
-        throw new Error("Failed to create order. Please try again.");
+        wrappedError = new Error("Failed to create order. Please try again.");
+
+      wrappedError.code = err.code;
+      wrappedError.errorLabels = err.errorLabels;
+      wrappedError.keyPattern = err.keyPattern;
+      wrappedError.cause = err;
+      throw wrappedError;
     }
   }
   throw new Error("Failed to create order after multiple attempts");
@@ -923,7 +975,7 @@ const debitWallet = async (customerId, walletRef, amountRupees, orderId, descrip
   if (!walletDoc.isActive()) throw new Error("Wallet inactive");
 
   const amountInPaise = rupeeToPaise(amountRupees);
-  const currentBalance = await WalletTransaction.getCurrentBalance(walletDoc._id);
+  const currentBalance = await WalletTransaction.getCurrentBalance(walletDoc._id, session);
 
   if (currentBalance < amountInPaise) {
     throw new Error(
@@ -1142,15 +1194,8 @@ export const addOrder = asyncHandler(async (req, res) => {
 
   // ── COD ──────────────────────────────────────────────────────────────────
   if (basePaymentMethod === "COD") {
-    const session = await mongoose.startSession();
-    session.startTransaction();
-
     try {
-      await updateStock(processedVegetables, "deduct", session);
-
-      const orderId = await generateUniqueOrderId();
       const completedOrderCount = await getWeeklyOrderCount(customerId);
-
       const cashbackAmount = calculateCashback(
         { finalPayableAmount, totalAmount: totals.totalAmount, paymentMethod: "COD", walletCreditUsed },
         customerId,
@@ -1158,59 +1203,64 @@ export const addOrder = asyncHandler(async (req, res) => {
       );
       const cashbackEligible = cashbackAmount > 0;
 
-      const result = await createOrderWithRetry(
-        {
-          orderId,
-          orderType,
-          customerInfo: customerId,
-          selectedVegetables: processedVegetables,
-          orderDate: new Date(),
-          couponCode: validatedCode,
-          couponId,
-          ...totals,
-          walletCreditUsed,
-          finalPayableAmount,
-          cashbackEligible,
-          cashbackAmount,
-          paymentMethod: "COD",
-          paymentStatus: finalPayableAmount === 0 ? "completed" : "pending",
-          orderStatus: "placed",
-          deliveryAddressId,
-          ...(orderType === "basket" && { selectedBasket: basketId }),
+      const result = await runWithTransactionRetry(
+        async (session) => {
+          await updateStock(processedVegetables, "deduct", session);
+
+          const orderId = await generateUniqueOrderId();
+          const created = await createOrderWithRetry(
+            {
+              orderId,
+              orderType,
+              customerInfo: customerId,
+              selectedVegetables: processedVegetables,
+              orderDate: new Date(),
+              couponCode: validatedCode,
+              couponId,
+              ...totals,
+              walletCreditUsed,
+              finalPayableAmount,
+              cashbackEligible,
+              cashbackAmount,
+              paymentMethod: "COD",
+              paymentStatus: finalPayableAmount === 0 ? "completed" : "pending",
+              orderStatus: "placed",
+              deliveryAddressId,
+              ...(orderType === "basket" && { selectedBasket: basketId }),
+            },
+            CONFIG.orderIdRetries,
+            session
+          );
+
+          if (walletCreditUsed > 0) {
+            await debitWallet(
+              customerId,
+              wallet,
+              walletCreditUsed,
+              created.orderId,
+              `Wallet credit applied to order ${created.orderId}`,
+              session
+            );
+          }
+
+          if (couponId) await incrementCouponUsage(couponId, customerId, session);
+
+          await User.findByIdAndUpdate(
+            customerId,
+            { $push: { orders: created.order._id } },
+            { session }
+          );
+
+          return created;
         },
-        CONFIG.orderIdRetries,
-        session
+        { retryDuplicateOrderId: true }
       );
-
-      if (walletCreditUsed > 0) {
-        await debitWallet(
-          customerId,
-          wallet,
-          walletCreditUsed,
-          result.orderId,
-          `Wallet credit applied to order ${result.orderId}`,
-          session
-        );
-      }
-
-      if (couponId) await incrementCouponUsage(couponId, customerId, session);
-
-      await User.findByIdAndUpdate(
-        customerId,
-        { $push: { orders: result.order._id } },
-        { session }
-      );
-
-      await session.commitTransaction();
-      session.endSession();
 
       const populated = await populateOrder(result.order._id);
       await dispatchOrderJobs(populated, { cashback: cashbackEligible && cashbackAmount > 0 });
 
       return res.json(new ApiResponse(201, populated, "Order placed with COD"));
     } catch (err) {
-      await session.abortTransaction();
-      session.endSession();
       return res.status(500).json(new ApiResponse(500, null, err.message));
     }
   }
@@ -1254,15 +1304,8 @@ export const addOrder = asyncHandler(async (req, res) => {
       );
     }
 
-    const session = await mongoose.startSession();
-    session.startTransaction();
-
     try {
-      await updateStock(processedVegetables, "deduct", session);
-
-      const orderId = await generateUniqueOrderId();
       const completedOrderCount = await getWeeklyOrderCount(customerId);
-
       const cashbackAmount = calculateCashback(
         { finalPayableAmount: 0, totalAmount: totals.totalAmount, paymentMethod: "WALLET", walletCreditUsed: totals.totalAmount },
         customerId,
@@ -1270,49 +1313,56 @@ export const addOrder = asyncHandler(async (req, res) => {
       );
       const cashbackEligible = cashbackAmount > 0;
 
-      const result = await createOrderWithRetry(
-        {
-          orderId,
-          orderType,
-          customerInfo: customerId,
-          selectedVegetables: processedVegetables,
-          orderDate: new Date(),
-          couponCode: validatedCode,
-          couponId,
-          ...totals,
-          walletCreditUsed: totals.totalAmount,
-          finalPayableAmount: 0,
-          cashbackEligible,
-          cashbackAmount,
-          paymentMethod: "WALLET",
-          paymentStatus: "completed",
-          orderStatus: "placed",
-          deliveryAddressId,
-          ...(orderType === "basket" && { selectedBasket: basketId }),
+      const result = await runWithTransactionRetry(
+        async (session) => {
+          await updateStock(processedVegetables, "deduct", session);
+
+          const orderId = await generateUniqueOrderId();
+          const created = await createOrderWithRetry(
+            {
+              orderId,
+              orderType,
+              customerInfo: customerId,
+              selectedVegetables: processedVegetables,
+              orderDate: new Date(),
+              couponCode: validatedCode,
+              couponId,
+              ...totals,
+              walletCreditUsed: totals.totalAmount,
+              finalPayableAmount: 0,
+              cashbackEligible,
+              cashbackAmount,
+              paymentMethod: "WALLET",
+              paymentStatus: "completed",
+              orderStatus: "placed",
+              deliveryAddressId,
+              ...(orderType === "basket" && { selectedBasket: basketId }),
+            },
+            CONFIG.orderIdRetries,
+            session
+          );
+
+          await debitWallet(
+            customerId,
+            wallet,
+            totals.totalAmount,
+            created.orderId,
+            `Payment for order ${created.orderId}`,
+            session
+          );
+
+          if (couponId) await incrementCouponUsage(couponId, customerId, session);
+
+          await User.findByIdAndUpdate(
+            customerId,
+            { $push: { orders: created.order._id } },
+            { session }
+          );
+
+          return created;
         },
-        CONFIG.orderIdRetries,
-        session
+        { retryDuplicateOrderId: true }
       );
-
-      await debitWallet(
-        customerId,
-        wallet,
-        totals.totalAmount,
-        result.orderId,
-        `Payment for order ${result.orderId}`,
-        session
-      );
-
-      if (couponId) await incrementCouponUsage(couponId, customerId, session);
-
-      await User.findByIdAndUpdate(
-        customerId,
-        { $push: { orders: result.order._id } },
-        { session }
-      );
-
-      await session.commitTransaction();
-      session.endSession();
 
       const populated = await populateOrder(result.order._id);
       await dispatchOrderJobs(populated, { cashback: cashbackEligible && cashbackAmount > 0 });
@@ -1332,8 +1382,6 @@ export const addOrder = asyncHandler(async (req, res) => {
         )
       );
     } catch (error) {
-      await session.abortTransaction();
-      session.endSession();
       return res.status(500).json(new ApiResponse(500, null, error.message));
     }
   }
@@ -1492,12 +1540,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     console.error("[verifyPayment] Could not fetch Razorpay notes — proceeding without wallet credit", err.message);
   }
 
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
   try {
-    await updateStock(processedVegetables, "deduct", session);
-
     const completedOrderCount = await getWeeklyOrderCount(customerId);
     const cashbackAmount = calculateCashback(
       { finalPayableAmount, totalAmount: totals.totalAmount, paymentMethod: "ONLINE", walletCreditUsed },
@@ -1506,70 +1549,65 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     );
     const cashbackEligible = cashbackAmount > 0;
 
-    const result = await createOrderWithRetry(
-      {
-        orderId,
-        orderType,
-        customerInfo: customerId,
-        selectedVegetables: processedVegetables,
-        orderDate: new Date(),
-        couponCode: validatedCode,
-        couponId,
-        ...totals,
-        walletCreditUsed,
-        finalPayableAmount,
-        cashbackEligible,
-        cashbackAmount,
-        paymentMethod: "ONLINE",
-        orderStatus: "placed",
-        paymentStatus: "completed",
-        razorpayOrderId: razorpay_order_id,
-        razorpayPaymentId: razorpay_payment_id,
-        deliveryAddressId,
-        ...(orderType === "basket" && { selectedBasket: basketId }),
+    const result = await runWithTransactionRetry(
+      async (session) => {
+        await updateStock(processedVegetables, "deduct", session);
+
+        const created = await createOrderWithRetry(
+          {
+            orderId,
+            orderType,
+            customerInfo: customerId,
+            selectedVegetables: processedVegetables,
+            orderDate: new Date(),
+            couponCode: validatedCode,
+            couponId,
+            ...totals,
+            walletCreditUsed,
+            finalPayableAmount,
+            cashbackEligible,
+            cashbackAmount,
+            paymentMethod: "ONLINE",
+            orderStatus: "placed",
+            paymentStatus: "completed",
+            razorpayOrderId: razorpay_order_id,
+            razorpayPaymentId: razorpay_payment_id,
+            deliveryAddressId,
+            ...(orderType === "basket" && { selectedBasket: basketId }),
+          },
+          CONFIG.orderIdRetries,
+          session
+        );
+
+        if (walletCreditUsed > 0) {
+          await debitWallet(
+            customerId,
+            null, // re-fetched fresh inside debitWallet to catch race conditions
+            walletCreditUsed,
+            created.orderId,
+            `Wallet credit applied to order ${created.orderId}`,
+            session
+          );
+        }
+
+        if (couponId) await incrementCouponUsage(couponId, customerId, session);
+
+        await User.findByIdAndUpdate(
+          customerId,
+          { $push: { orders: created.order._id } },
+          { session }
+        );
+
+        return created;
       },
-      CONFIG.orderIdRetries,
-      session
+      { retryDuplicateOrderId: false }
     );
-
-    if (walletCreditUsed > 0) {
-      await debitWallet(
-        customerId,
-        null, // re-fetched fresh inside debitWallet to catch race conditions
-        walletCreditUsed,
-        result.orderId,
-        `Wallet credit applied to order ${result.orderId}`,
-        session
-      );
-    }
-
-    if (couponId) await incrementCouponUsage(couponId, customerId, session);
-
-    await User.findByIdAndUpdate(
-      customerId,
-      { $push: { orders: result.order._id } },
-      { session }
-    );
-
-    await session.commitTransaction();
-    session.endSession();
 
     const populated = await populateOrder(result.order._id);
     await dispatchOrderJobs(populated, { cashback: cashbackEligible && cashbackAmount > 0 });
 
     res.json(new ApiResponse(200, populated, "Payment verified"));
   } catch (err) {
-    await session.abortTransaction();
-    session.endSession();
-
-    if (processedVegetables?.length) {
-      try {
-        await updateStock(processedVegetables, "restore");
-      } catch (restoreErr) {
-        console.error("Stock restore failed:", restoreErr.message);
-      }
-    }
-
     console.error("verifyPayment failed:", err.message, err.stack);
     return res.status(500).json(new ApiResponse(500, null, err.message));
   }
