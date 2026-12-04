@@ -474,6 +474,10 @@ VegBazar is a comprehensive e-commerce platform for selling fresh vegetables wit
 - `JWT_SECRET` - JWT signing secret
 - `RAZORPAY_KEY_ID` - Razorpay API key
 - `RAZORPAY_KEY_SECRET` - Razorpay secret
+- `RAZORPAY_WEBHOOK_SECRET` - Webhook signing secret for `POST /api/orders/razorpay-webhook`; configure Razorpay to send `refund.created`, `refund.processed`, and `refund.failed` events
+
+Refunds still pending or marked failed remain in `OrderIdReservation` with
+`needs_reconciliation`; failed refunds require manual review before retrying.
 - `CLOUDINARY_NAME` - Cloudinary account
 - `CLOUDINARY_API_KEY` - Cloudinary API key
 - `CLOUDINARY_API_SECRET` - Cloudinary secret

@@ -16,6 +16,10 @@ const WalletSchema = new mongoose.Schema(
       default: "active",
       required: true,
     },
+    balanceVersion: {
+      type: Number,
+      default: 0,
+    },
   },
   {
     timestamps: true,

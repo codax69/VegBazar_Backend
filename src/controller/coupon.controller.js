@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Coupon from "../Model/coupon.model.js";
 import { ApiResponse } from "../utility/ApiResponse.utility.js";
 import { asyncHandler } from "../utility/AsyncHandler.utility.js";
@@ -337,13 +338,76 @@ export const deleteCoupon = asyncHandler(async (req, res) => {
 
 // Increment coupon usage (called after successful order)
 export const incrementCouponUsage = async (couponId, customerId, session = null) => {
-  const updateData = {
-    $inc: { usedCount: 1 },
-  };
+  const normalizedCustomerId =
+    customerId && mongoose.Types.ObjectId.isValid(customerId)
+      ? new mongoose.Types.ObjectId(customerId.toString())
+      : customerId;
 
-  if (customerId) {
-    updateData.$push = { usedBy: customerId };
+  const andConditions = [
+    {
+      $or: [
+        { expiryDate: null },
+        { expiryDate: { $exists: false } },
+        { expiryDate: { $gt: new Date() } },
+      ],
+    },
+    {
+      $or: [
+        { usageLimit: null },
+        { usageLimit: { $exists: false } },
+        { $expr: { $lt: ["$usedCount", "$usageLimit"] } },
+      ],
+    },
+  ];
+
+  if (normalizedCustomerId) {
+    andConditions.push({
+      $or: [
+        { perUserLimit: null },
+        { perUserLimit: { $exists: false } },
+        {
+          $expr: {
+            $lt: [
+              {
+                $size: {
+                  $filter: {
+                    input: { $ifNull: ["$usedBy", []] },
+                    as: "uid",
+                    cond: { $eq: ["$$uid", normalizedCustomerId] },
+                  },
+                },
+              },
+              "$perUserLimit",
+            ],
+          },
+        },
+      ],
+    });
   }
 
-  await Coupon.findByIdAndUpdate(couponId, updateData, session ? { session } : {});
+  const filter = {
+    _id: couponId,
+    isActive: true,
+    $and: andConditions,
+  };
+
+  const updateData = {
+    $inc: { usedCount: 1 },
+    ...(normalizedCustomerId ? { $push: { usedBy: normalizedCustomerId } } : {}),
+  };
+
+  const updated = await Coupon.findOneAndUpdate(
+    filter,
+    updateData,
+    session ? { new: true, session } : { new: true },
+  );
+
+  if (!updated) {
+    const err = new Error("Coupon usage limit reached");
+    err.statusCode = 400;
+    err.code = "COUPON_LIMIT_EXCEEDED";
+    throw err;
+  }
+
+  return updated;
 };

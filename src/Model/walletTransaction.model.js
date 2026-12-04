@@ -100,6 +100,40 @@ walletTransactionSchema.virtual("closingBalanceInRupees").get(function () {
   return this.closingBalance / 100;
 });
 
+const withWalletTransaction = async (session, callback) => {
+  if (session) return callback(session);
+
+  const ownedSession = await mongoose.startSession();
+  try {
+    let result;
+    await ownedSession.withTransaction(async () => {
+      result = await callback(ownedSession);
+    });
+    return result;
+  } finally {
+    await ownedSession.endSession();
+  }
+};
+
+const lockWalletBalance = async (walletId, session, requireActive = false) => {
+  const filter = { _id: walletId };
+  if (requireActive) filter.status = "active";
+
+  const wallet = await mongoose.model("Wallet").findOneAndUpdate(
+    filter,
+    { $inc: { balanceVersion: 1 } },
+    { new: true, session },
+  );
+  if (wallet) return;
+
+  const error = new Error(
+    requireActive ? "Wallet is not active or not found" : "Wallet not found",
+  );
+  error.code = requireActive ? "WALLET_INACTIVE" : "WALLET_NOT_FOUND";
+  error.statusCode = requireActive ? 400 : 404;
+  throw error;
+};
+
 // Instance Methods
 walletTransactionSchema.methods.reverse = async function (session) {
   if (this.status === "reversed") {
@@ -110,36 +144,44 @@ walletTransactionSchema.methods.reverse = async function (session) {
     throw new Error("Only debit transactions can be reversed");
   }
 
-  this.status = "reversed";
-  await this.save({ session });
-
-  // Get current balance before creating reversal transaction
-  const currentBalance = await this.constructor.getCurrentBalance(
-    this.walletId,
+  const reversalTxn = await withWalletTransaction(
     session,
+    async (transactionSession) => {
+      await lockWalletBalance(this.walletId, transactionSession);
+
+      const original = await this.constructor.findOneAndUpdate(
+        { _id: this._id, type: "debit", status: { $ne: "reversed" } },
+        { $set: { status: "reversed" } },
+        { new: true, session: transactionSession },
+      );
+      if (!original) throw new Error("Transaction already reversed");
+
+      const currentBalance = await this.constructor.getCurrentBalance(
+        this.walletId,
+        transactionSession,
+      );
+      const [created] = await this.constructor.create(
+        [
+          {
+            walletId: this.walletId,
+            type: "credit",
+            source: "reversal",
+            referenceId: `REV_${this.referenceId}`,
+            amount: this.amount,
+            openingBalance: currentBalance,
+            closingBalance: currentBalance + this.amount,
+            description: `Reversal of ${this.referenceId}`,
+            metadata: { originalTransactionId: this._id },
+          },
+        ],
+        { session: transactionSession },
+      );
+      return created;
+    },
   );
 
-  // Create reversal credit transaction
-  const reversalTxn = await this.constructor.create(
-    [
-      {
-        walletId: this.walletId,
-        type: "credit",
-        source: "reversal",
-        referenceId: `REV_${this.referenceId}`,
-        amount: this.amount,
-        openingBalance: currentBalance,
-        closingBalance: currentBalance + this.amount,
-        description: `Reversal of ${this.referenceId}`,
-        metadata: {
-          originalTransactionId: this._id,
-        },
-      },
-    ],
-    { session },
-  );
-
-  return reversalTxn[0];
+  this.status = "reversed";
+  return reversalTxn;
 };
 
 // Static Methods
@@ -148,7 +190,7 @@ walletTransactionSchema.statics.getCurrentBalance = async function (
   session = null,
 ) {
   const lastTxn = await this.findOne({ walletId })
-    .sort({ createdAt: -1 })
+    .sort({ createdAt: -1, _id: -1 })
     .session(session)
     .lean();
 
@@ -190,24 +232,26 @@ walletTransactionSchema.statics.createCreditTransaction = async function (
   description = "",
   session,
 ) {
-  const currentBalance = await this.getCurrentBalance(walletId, session);
-
-  return await this.create(
-    [
-      {
-        walletId,
-        type: "credit",
-        source,
-        referenceId,
-        amount,
-        openingBalance: currentBalance,
-        closingBalance: currentBalance + amount,
-        description,
-        status: "success",
-      },
-    ],
-    { session },
-  );
+  return withWalletTransaction(session, async (transactionSession) => {
+    await lockWalletBalance(walletId, transactionSession);
+    const currentBalance = await this.getCurrentBalance(walletId, transactionSession);
+    return this.create(
+      [
+        {
+          walletId,
+          type: "credit",
+          source,
+          referenceId,
+          amount,
+          openingBalance: currentBalance,
+          closingBalance: currentBalance + amount,
+          description,
+          status: "success",
+        },
+      ],
+      { session: transactionSession },
+    );
+  });
 };
 
 walletTransactionSchema.statics.createDebitTransaction = async function (
@@ -218,28 +262,34 @@ walletTransactionSchema.statics.createDebitTransaction = async function (
   description = "",
   session,
 ) {
-  const currentBalance = await this.getCurrentBalance(walletId, session);
+  return withWalletTransaction(session, async (transactionSession) => {
+    await lockWalletBalance(walletId, transactionSession, true);
+    const currentBalance = await this.getCurrentBalance(walletId, transactionSession);
 
-  if (currentBalance < amount) {
-    throw new Error("Insufficient wallet balance");
-  }
+    if (currentBalance < amount) {
+      const error = new Error("Insufficient wallet balance");
+      error.code = "INSUFFICIENT_WALLET_BALANCE";
+      error.statusCode = 400;
+      throw error;
+    }
 
-  return await this.create(
-    [
-      {
-        walletId,
-        type: "debit",
-        source,
-        referenceId,
-        amount,
-        openingBalance: currentBalance,
-        closingBalance: currentBalance - amount,
-        description,
-        status: "success",
-      },
-    ],
-    { session },
-  );
+    return this.create(
+      [
+        {
+          walletId,
+          type: "debit",
+          source,
+          referenceId,
+          amount,
+          openingBalance: currentBalance,
+          closingBalance: currentBalance - amount,
+          description,
+          status: "success",
+        },
+      ],
+      { session: transactionSession },
+    );
+  });
 };
 
 // Pre-save validation

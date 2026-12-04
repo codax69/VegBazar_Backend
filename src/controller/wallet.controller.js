@@ -11,6 +11,54 @@ import {
 } from "../utility/walletHelpers.utility.js";
 import mongoose from "mongoose";
 
+const MAX_WALLET_TX_ATTEMPTS = 3;
+
+const isUnknownCommitResult = (err) =>
+  Boolean(err?.errorLabels?.includes?.("UnknownTransactionCommitResult"));
+
+const isAbortedTransientTransactionError = (err) =>
+  !isUnknownCommitResult(err) &&
+  Boolean(
+    err?.errorLabels?.includes?.("TransientTransactionError") ||
+      err?.code === 251 ||
+      err?.code === 112,
+  );
+
+const runWalletTransactionWithRetry = async (
+  fn,
+  maxAttempts = MAX_WALLET_TX_ATTEMPTS,
+) => {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const session = await mongoose.startSession();
+    session.startTransaction();
+
+    try {
+      const result = await fn(session, attempt);
+      await session.commitTransaction();
+      return result;
+    } catch (error) {
+      try {
+        if (
+          typeof session.inTransaction !== "function" ||
+          session.inTransaction()
+        ) {
+          await session.abortTransaction();
+        }
+      } catch {
+        // Ignore abort errors so the original error (e.g. UnknownTransactionCommitResult) is preserved
+      }
+
+      if (attempt < maxAttempts - 1 && isAbortedTransientTransactionError(error)) {
+        await new Promise((r) => setTimeout(r, 50 << attempt));
+        continue;
+      }
+      throw error;
+    } finally {
+      await session.endSession();
+    }
+  }
+};
+
 /**
  * @desc    Get user wallet
  * @route   GET /api/wallet
@@ -145,36 +193,26 @@ export const creditWallet = asyncHandler(async (req, res) => {
 
   const amountInPaise = rupeeToPaise(amount);
 
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
-    const transaction = await WalletTransaction.createCreditTransaction(
+  const transaction = await runWalletTransactionWithRetry((session) =>
+    WalletTransaction.createCreditTransaction(
       wallet._id,
       source,
       referenceId,
       amountInPaise,
       description,
       session,
-    );
+    ),
+  );
 
-    await session.commitTransaction();
-
-    res.status(201).json(
-      new ApiResponse(
-        201,
-        {
-          transaction: formatTransaction(transaction[0]),
-        },
-        "Wallet credited successfully",
-      ),
-    );
-  } catch (error) {
-    await session.abortTransaction();
-    throw error;
-  } finally {
-    session.endSession();
-  }
+  res.status(201).json(
+    new ApiResponse(
+      201,
+      {
+        transaction: formatTransaction(transaction[0]),
+      },
+      "Wallet credited successfully",
+    ),
+  );
 });
 
 /**
@@ -197,29 +235,35 @@ export const debitWallet = asyncHandler(async (req, res) => {
 
   const amountInPaise = rupeeToPaise(amount);
 
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
   try {
-    const currentBalance = await WalletTransaction.getCurrentBalance(
-      wallet._id,
-      session,
-    );
+    const transaction = await runWalletTransactionWithRetry(async (session) => {
+      const lockedWallet = await Wallet.findOneAndUpdate(
+        { _id: wallet._id, status: "active" },
+        { $inc: { balanceVersion: 1 } },
+        { new: true, session },
+      );
+      if (!lockedWallet) {
+        throw new ApiError(400, "Wallet is not active");
+      }
 
-    if (currentBalance < amountInPaise) {
-      throw new ApiError(400, "Insufficient wallet balance");
-    }
+      const currentBalance = await WalletTransaction.getCurrentBalance(
+        wallet._id,
+        session,
+      );
 
-    const transaction = await WalletTransaction.createDebitTransaction(
-      wallet._id,
-      source,
-      referenceId,
-      amountInPaise,
-      description,
-      session,
-    );
+      if (currentBalance < amountInPaise) {
+        throw new ApiError(400, "Insufficient wallet balance");
+      }
 
-    await session.commitTransaction();
+      return WalletTransaction.createDebitTransaction(
+        wallet._id,
+        source,
+        referenceId,
+        amountInPaise,
+        description,
+        session,
+      );
+    });
 
     res.status(201).json(
       new ApiResponse(
@@ -231,10 +275,13 @@ export const debitWallet = asyncHandler(async (req, res) => {
       ),
     );
   } catch (error) {
-    await session.abortTransaction();
+    if (
+      error.code === "WALLET_INACTIVE" ||
+      error.code === "INSUFFICIENT_WALLET_BALANCE"
+    ) {
+      throw new ApiError(400, error.message);
+    }
     throw error;
-  } finally {
-    session.endSession();
   }
 });
 
@@ -294,30 +341,20 @@ export const reverseTransaction = asyncHandler(async (req, res) => {
     throw new ApiError(400, "Only debit transactions can be reversed");
   }
 
-  const session = await mongoose.startSession();
-  session.startTransaction();
+  const reversalTxn = await runWalletTransactionWithRetry((session) =>
+    transaction.reverse(session),
+  );
 
-  try {
-    const reversalTxn = await transaction.reverse(session);
-
-    await session.commitTransaction();
-
-    res.status(201).json(
-      new ApiResponse(
-        201,
-        {
-          originalTransaction: formatTransaction(transaction),
-          reversalTransaction: formatTransaction(reversalTxn),
-        },
-        "Transaction reversed successfully",
-      ),
-    );
-  } catch (error) {
-    await session.abortTransaction();
-    throw error;
-  } finally {
-    session.endSession();
-  }
+  res.status(201).json(
+    new ApiResponse(
+      201,
+      {
+        originalTransaction: formatTransaction(transaction),
+        reversalTransaction: formatTransaction(reversalTxn),
+      },
+      "Transaction reversed successfully",
+    ),
+  );
 });
 
 /**

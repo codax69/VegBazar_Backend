@@ -4,6 +4,7 @@ import {
   getOrderById,
   addOrder,
   verifyPayment,
+  handleRazorpayWebhook,
   getRazorpayKey,
   calculateTodayOrderTotal,
   calculatePrice,
@@ -40,6 +41,7 @@ const router = Router();
 
 // ============= PUBLIC ROUTES =============
 // No authentication required
+router.post("/razorpay-webhook", handleRazorpayWebhook);
 router.get("/get-key", getRazorpayKey);
 router.post("/calculate-price", calculatePrice);
 router.post("/validate-coupon-basket", validateCouponForBasket);

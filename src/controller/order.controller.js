@@ -16,6 +16,7 @@ import "dotenv/config";
 import { DELIVERY_CHARGES } from "../../const.js";
 import Wallet from "../Model/wallet.model.js";
 import WalletTransaction from "../Model/walletTransaction.model.js";
+import OrderIdReservation from "../Model/orderIdReservation.model.js";
 import { rupeeToPaise, generateReferenceId } from "../utility/walletHelpers.utility.js";
 import mongoose from "mongoose";
 import {
@@ -315,6 +316,695 @@ try {
   }
 }
 
+const ORDER_ID_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
+
+const reserveOrderId = async (orderId) => {
+  try {
+    await OrderIdReservation.create({
+      _id: orderId,
+      status: "reserved",
+      expiresAt: new Date(Date.now() + ORDER_ID_RESERVATION_TTL_MS),
+    });
+    return true;
+  } catch (err) {
+    if (err?.code === 11000) return false;
+    throw err;
+  }
+};
+
+// The TTL is abandoned-reservation cleanup, not a payment checkout deadline.
+const consumeOrderIdReservation = async (orderId, session = null) => {
+  const consumed = await OrderIdReservation.findOneAndUpdate(
+    { _id: orderId, status: "reserved" },
+    { $set: { status: "consumed", expiresAt: null } },
+    session ? { new: true, session } : { new: true },
+  );
+  if (consumed) return consumed;
+
+  const existingQuery = OrderIdReservation.findById(orderId);
+  const existing = session ? await existingQuery.session(session) : await existingQuery;
+  if (existing) {
+    const err = new Error("Order ID already exists");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const created = await OrderIdReservation.create(
+    [{ _id: orderId, status: "consumed", expiresAt: null }],
+    session ? { session } : {},
+  );
+  return created[0];
+};
+
+const releaseOrderIdReservation = async (orderId) => {
+  try {
+    await OrderIdReservation.deleteOne({ _id: orderId, status: "reserved" });
+  } catch {
+    // Best-effort cleanup; TTL expires abandoned reservations
+  }
+};
+
+const REFUND_CLAIM_TTL_MS = 2 * 60 * 1000;
+
+const selectMatchingRazorpayRefund = (refunds, orderId) => {
+  const matching = refunds.filter(
+    (refund) =>
+      refund?.notes?.orderId === orderId ||
+      (!refund?.notes?.orderId && refunds.length === 1),
+  );
+  if (!matching.length) return null;
+
+  return (
+    matching.find(
+      (refund) => String(refund.status || "").toLowerCase() === "processed",
+    ) ||
+    matching.find(
+      (refund) => String(refund.status || "").toLowerCase() !== "failed",
+    ) ||
+    matching[0]
+  );
+};
+
+const preservePendingVerification = async ({
+  orderId,
+  razorpayOrderId,
+  razorpayPaymentId,
+  reason,
+}) => {
+  try {
+    const updated = await OrderIdReservation.findOneAndUpdate(
+      {
+        _id: orderId,
+        status: "reserved",
+        $or: [
+          { razorpayOrderId: null },
+          { razorpayOrderId: { $exists: false } },
+          { razorpayOrderId },
+        ],
+      },
+      {
+        $set: {
+          razorpayOrderId,
+          razorpayPaymentId,
+          recoveryAction: "verify_payment",
+          failureReason: reason,
+          expiresAt: null,
+        },
+      },
+      { new: true },
+    );
+    if (updated) return;
+
+    const existing = await OrderIdReservation.findById(orderId).lean();
+    if (existing) return;
+
+    await OrderIdReservation.create({
+      _id: orderId,
+      status: "reserved",
+      razorpayOrderId,
+      razorpayPaymentId,
+      recoveryAction: "verify_payment",
+      failureReason: reason,
+      expiresAt: null,
+    });
+  } catch (recordErr) {
+    if (recordErr?.code === 11000) return;
+    console.error("[verifyPayment] Could not preserve pending verification details:", {
+      orderId,
+      error: recordErr.message,
+    });
+  }
+};
+
+const recordPaymentReconciliation = async (
+  orderId,
+  fields,
+  extraFilter = {},
+) => {
+  try {
+    return await OrderIdReservation.findOneAndUpdate(
+      {
+        _id: orderId,
+        status: { $nin: ["consumed", "refunded"] },
+        refundStatus: { $ne: "processed" },
+        ...extraFilter,
+      },
+      { $set: { ...fields, expiresAt: null } },
+      { upsert: true, new: true },
+    );
+  } catch (dbErr) {
+    if (dbErr?.code === 11000) {
+      return OrderIdReservation.findById(orderId).lean();
+    }
+    throw dbErr;
+  }
+};
+
+const acquireAutomaticRefundClaim = async ({
+  orderId,
+  razorpayOrderId,
+  razorpayPaymentId,
+  failureReason,
+}) => {
+  const claimToken = crypto.randomUUID();
+  const claimedAt = new Date();
+  try {
+    const reservation = await OrderIdReservation.findOneAndUpdate(
+      {
+        _id: orderId,
+        status: { $nin: ["consumed", "refunded", "needs_reconciliation"] },
+        refundStatus: {
+          $nin: ["requested", "submitting", "pending", "processed", "failed"],
+        },
+      },
+      {
+        $set: {
+          status: "needs_reconciliation",
+          recoveryAction: "refund",
+          refundStatus: "requested",
+          razorpayOrderId,
+          razorpayPaymentId,
+          failureReason,
+          refundError: null,
+          refundClaimToken: claimToken,
+          refundClaimedAt: claimedAt,
+          expiresAt: null,
+        },
+      },
+      { upsert: true, new: true },
+    );
+    if (reservation?.refundClaimToken === claimToken) {
+      return { claimed: true, claimToken, reservation };
+    }
+    const existing =
+      reservation || (await OrderIdReservation.findById(orderId).lean());
+    return { claimed: false, claimToken: null, reservation: existing };
+  } catch (dbErr) {
+    if (dbErr?.code === 11000) {
+      const existing = await OrderIdReservation.findById(orderId).lean();
+      return { claimed: false, claimToken: null, reservation: existing };
+    }
+    throw dbErr;
+  }
+};
+
+const submitClaimedRefund = async ({
+  orderId,
+  razorpayOrderId,
+  razorpayPaymentId,
+  failureReason,
+  refundReason,
+  claimToken,
+}) => {
+  let refund;
+  try {
+    refund = await ensureRazorpayConfigured().payments.refund(razorpayPaymentId, {
+      notes: {
+        orderId,
+        razorpayOrderId,
+        reason: refundReason || failureReason,
+      },
+    });
+  } catch (refundErr) {
+    console.error("[verifyPayment] Auto-refund failed:", {
+      orderId,
+      razorpayOrderId,
+      razorpayPaymentId,
+      error: refundErr.message,
+    });
+    try {
+      await OrderIdReservation.findOneAndUpdate(
+        {
+          _id: orderId,
+          status: "needs_reconciliation",
+          refundClaimToken: claimToken,
+        },
+        {
+          $set: {
+            refundStatus: "unknown",
+            refundError: refundErr.message,
+            refundClaimToken: null,
+            refundClaimedAt: null,
+          },
+        },
+        { new: true },
+      );
+    } catch (recordErr) {
+      console.error("[verifyPayment] Could not update failed refund state:", {
+        orderId,
+        error: recordErr.message,
+      });
+    }
+    return { reconciliationRequired: true };
+  }
+
+  const refundStatus =
+    typeof refund?.status === "string" ? refund.status.toLowerCase() : "unknown";
+  const refundProcessed = refundStatus === "processed";
+  try {
+    const updatedReservation = await OrderIdReservation.findOneAndUpdate(
+      {
+        _id: orderId,
+        status: "needs_reconciliation",
+        refundClaimToken: claimToken,
+      },
+      {
+        $set: {
+          status: refundProcessed ? "refunded" : "needs_reconciliation",
+          recoveryAction: "refund",
+          refundStatus,
+          razorpayOrderId,
+          razorpayPaymentId,
+          refundId: refund?.id || null,
+          failureReason,
+          refundError:
+            refundStatus === "failed"
+              ? refund.error_description || "Razorpay refund failed"
+              : null,
+          refundClaimToken: null,
+          refundClaimedAt: null,
+          expiresAt: null,
+        },
+      },
+      { new: true },
+    );
+    if (
+      updatedReservation?.status === "consumed" ||
+      updatedReservation?.refundStatus === "processed"
+    ) {
+      return {
+        refundProcessed: updatedReservation?.refundStatus === "processed",
+        paymentAlreadyResolved: true,
+        reconciliationRequired: false,
+      };
+    }
+  } catch (recordErr) {
+    console.error("[verifyPayment] Refund outcome could not be persisted:", {
+      orderId,
+      refundId: refund?.id || null,
+      refundStatus,
+      error: recordErr.message,
+    });
+  }
+  return {
+    refundProcessed,
+    reconciliationRequired: !refundProcessed,
+  };
+};
+
+const recoverPaymentRefund = async ({
+  orderId,
+  razorpayOrderId,
+  razorpayPaymentId,
+  failureReason,
+}) => {
+  const gateway = ensureRazorpayConfigured();
+  const refundsResponse = await gateway.payments.fetchMultipleRefund(
+    razorpayPaymentId,
+    { count: 100 },
+  );
+  const refunds = Array.isArray(refundsResponse?.items)
+    ? refundsResponse.items
+    : [];
+  const matchingRefund = selectMatchingRazorpayRefund(refunds, orderId);
+
+  if (matchingRefund) {
+    const refundStatus =
+      typeof matchingRefund.status === "string"
+        ? matchingRefund.status.toLowerCase()
+        : "unknown";
+    const refundProcessed = refundStatus === "processed";
+    const refundFailed = refundStatus === "failed";
+    const reservation = await recordPaymentReconciliation(
+      orderId,
+      {
+        status: refundProcessed ? "refunded" : "needs_reconciliation",
+        recoveryAction: "refund",
+        refundStatus,
+        refundId: matchingRefund.id || null,
+        razorpayOrderId,
+        razorpayPaymentId,
+        failureReason,
+        refundError: refundFailed
+          ? matchingRefund.error_description ||
+            matchingRefund.error_reason ||
+            "Razorpay refund failed"
+          : null,
+        refundClaimToken: null,
+        refundClaimedAt: null,
+      },
+      refundProcessed || refundFailed
+        ? {}
+        : { refundStatus: { $nin: ["failed", "processed"] } },
+    );
+    return {
+      refundProcessed:
+        reservation?.refundStatus === "processed" || refundProcessed,
+      reconciliationRequired:
+        reservation?.refundStatus !== "processed" && !refundProcessed,
+    };
+  }
+
+  const claimToken = crypto.randomUUID();
+  const staleClaimBefore = new Date(Date.now() - REFUND_CLAIM_TTL_MS);
+  const claim = await OrderIdReservation.findOneAndUpdate(
+    {
+      _id: orderId,
+      status: "needs_reconciliation",
+      $and: [
+        {
+          $or: [{ refundId: null }, { refundId: { $exists: false } }],
+        },
+        {
+          refundStatus: { $in: ["requested", "unknown", "submitting"] },
+        },
+        {
+          $or: [
+            { recoveryAction: "refund" },
+            { recoveryAction: null, refundStatus: "requested" },
+            { recoveryAction: { $exists: false }, refundStatus: "requested" },
+          ],
+        },
+        {
+          $or: [
+            { refundClaimedAt: null },
+            { refundClaimedAt: { $exists: false } },
+            { refundClaimedAt: { $lt: staleClaimBefore } },
+          ],
+        },
+      ],
+    },
+    {
+      $set: {
+        refundStatus: "submitting",
+        recoveryAction: "refund",
+        razorpayOrderId,
+        razorpayPaymentId,
+        refundClaimToken: claimToken,
+        refundClaimedAt: new Date(),
+        expiresAt: null,
+      },
+    },
+    { new: true },
+  );
+  if (!claim) return { reconciliationRequired: true };
+
+  return submitClaimedRefund({
+    orderId,
+    razorpayOrderId,
+    razorpayPaymentId,
+    failureReason: failureReason || claim.failureReason,
+    claimToken,
+  });
+};
+
+export const reconcilePendingPaymentRefunds = async ({
+  limit = 20,
+  staleAfterMs = REFUND_CLAIM_TTL_MS,
+} = {}) => {
+  const staleBefore = new Date(Date.now() - staleAfterMs);
+  const pendingReservations = await OrderIdReservation.find({
+    status: "needs_reconciliation",
+    refundStatus: { $in: ["requested", "unknown", "submitting"] },
+    razorpayPaymentId: { $ne: null },
+    $and: [
+      { $or: [{ refundId: null }, { refundId: { $exists: false } }] },
+      {
+        $or: [
+          { recoveryAction: "refund" },
+          { recoveryAction: null, refundStatus: "requested" },
+          { recoveryAction: { $exists: false }, refundStatus: "requested" },
+        ],
+      },
+      {
+        $or: [
+          { refundClaimedAt: null },
+          { refundClaimedAt: { $exists: false } },
+          { refundClaimedAt: { $lt: staleBefore } },
+        ],
+      },
+    ],
+  })
+    .limit(limit)
+    .lean();
+
+  const results = [];
+  for (const reservation of pendingReservations) {
+    try {
+      const existingOrder = await Order.findOne({
+        $or: [
+          { orderId: reservation._id },
+          { razorpayPaymentId: reservation.razorpayPaymentId },
+        ],
+      }).lean();
+      if (existingOrder) continue;
+
+      const outcome = await recoverPaymentRefund({
+        orderId: reservation._id,
+        razorpayOrderId: reservation.razorpayOrderId,
+        razorpayPaymentId: reservation.razorpayPaymentId,
+        failureReason: reservation.failureReason || "Stale refund recovery",
+      });
+      results.push({ orderId: reservation._id, ...outcome });
+    } catch (err) {
+      results.push({ orderId: reservation._id, error: err.message });
+    }
+  }
+  return results;
+};
+
+const handleVerifyPaymentFailure = async ({
+  err,
+  orderId,
+  razorpayOrderId,
+  razorpayPaymentId,
+}) => {
+  let existingOrder;
+  try {
+    existingOrder = await Order.findOne({ razorpayPaymentId }).lean();
+  } catch (lookupErr) {
+    console.error("[verifyPayment] Could not check for a committed order before refund:", {
+      orderId,
+      error: lookupErr.message,
+    });
+    return { reconciliationRequired: true };
+  }
+  if (existingOrder) {
+    if (
+      existingOrder.orderId === orderId &&
+      existingOrder.razorpayOrderId === razorpayOrderId
+    ) {
+      return { existingOrder };
+    }
+    return { orderMismatch: true };
+  }
+
+  if (isUnknownCommitResult(err)) {
+    try {
+      const reservation = await recordPaymentReconciliation(
+        orderId,
+        {
+          status: "needs_reconciliation",
+          recoveryAction: null,
+          refundStatus: "unknown",
+          razorpayOrderId,
+          razorpayPaymentId,
+          failureReason: err.message,
+        },
+        {
+          status: { $nin: ["consumed", "refunded", "needs_reconciliation"] },
+          refundStatus: {
+            $nin: ["requested", "submitting", "pending", "processed", "failed"],
+          },
+        },
+      );
+      return { reservationConsumed: reservation?.status === "consumed" };
+    } catch (recordErr) {
+      console.error("[verifyPayment] Could not persist ambiguous payment state:", {
+        orderId,
+        error: recordErr.message,
+      });
+      return { reconciliationRequired: true };
+    }
+  }
+
+  let claimResult;
+  try {
+    claimResult = await acquireAutomaticRefundClaim({
+      orderId,
+      razorpayOrderId,
+      razorpayPaymentId,
+      failureReason: err.message,
+    });
+  } catch (recordErr) {
+    console.error("[verifyPayment] Could not persist recovery state before refund:", {
+      orderId,
+      error: recordErr.message,
+    });
+    return { reconciliationRequired: true };
+  }
+
+  if (claimResult.claimed) {
+    return submitClaimedRefund({
+      orderId,
+      razorpayOrderId,
+      razorpayPaymentId,
+      failureReason: err.message,
+      refundReason: err.code || err.message,
+      claimToken: claimResult.claimToken,
+    });
+  }
+
+  const existing = claimResult.reservation;
+  if (!existing) {
+    return { reconciliationRequired: true };
+  }
+  if (existing.status === "consumed") {
+    try {
+      const committed = await Order.findOne({ razorpayPaymentId }).lean();
+      if (committed) {
+        if (
+          committed.orderId === orderId &&
+          committed.razorpayOrderId === razorpayOrderId
+        ) {
+          return { existingOrder: committed };
+        }
+        return { orderMismatch: true };
+      }
+    } catch {
+      // Fall through to reconciliationRequired
+    }
+    return { reservationConsumed: true };
+  }
+  if (existing.status === "refunded" || existing.refundStatus === "processed") {
+    return { paymentAlreadyResolved: true, refundProcessed: true };
+  }
+  if (existing.refundStatus === "pending" || existing.refundStatus === "failed") {
+    return { reconciliationRequired: true };
+  }
+
+  const claimAgeMs = existing.refundClaimedAt
+    ? Date.now() - new Date(existing.refundClaimedAt).getTime()
+    : Infinity;
+  if (
+    ["requested", "submitting"].includes(existing.refundStatus) &&
+    claimAgeMs < REFUND_CLAIM_TTL_MS
+  ) {
+    return { reconciliationRequired: true };
+  }
+
+  if (
+    existing.recoveryAction === "refund" ||
+    existing.refundStatus === "requested"
+  ) {
+    try {
+      return await recoverPaymentRefund({
+        orderId,
+        razorpayOrderId,
+        razorpayPaymentId,
+        failureReason: existing.failureReason || err.code || err.message,
+      });
+    } catch (recoveryErr) {
+      console.error("[verifyPayment] Could not reconcile the Razorpay refund:", {
+        orderId,
+        error: recoveryErr.message,
+      });
+    }
+  }
+
+  return { reconciliationRequired: true };
+};
+
+export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
+  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  if (!secret) {
+    throw new ApiError(503, "Razorpay webhook secret is not configured");
+  }
+
+  const signature = req.get("x-razorpay-signature");
+  if (!Buffer.isBuffer(req.rawBody) || typeof signature !== "string") {
+    return res.status(400).json(new ApiResponse(400, null, "Invalid Razorpay webhook"));
+  }
+
+  const expectedSignature = crypto
+    .createHmac("sha256", secret)
+    .update(req.rawBody)
+    .digest();
+  if (
+    !/^[0-9a-fA-F]+$/.test(signature) ||
+    signature.length !== expectedSignature.length * 2
+  ) {
+    return res.status(400).json(new ApiResponse(400, null, "Invalid Razorpay webhook signature"));
+  }
+  const receivedSignature = Buffer.from(signature, "hex");
+  if (
+    receivedSignature.length !== expectedSignature.length ||
+    !crypto.timingSafeEqual(receivedSignature, expectedSignature)
+  ) {
+    return res.status(400).json(new ApiResponse(400, null, "Invalid Razorpay webhook signature"));
+  }
+
+  const event = req.body?.event;
+  if (!["refund.created", "refund.processed", "refund.failed"].includes(event)) {
+    return res.status(200).json(new ApiResponse(200, null, "Webhook event ignored"));
+  }
+
+  const refund = req.body?.payload?.refund?.entity;
+  if (!refund?.id || !refund.payment_id) {
+    return res.status(400).json(new ApiResponse(400, null, "Missing refund details"));
+  }
+
+  const reservation = await OrderIdReservation.findOne({
+    $or: [{ refundId: refund.id }, { razorpayPaymentId: refund.payment_id }],
+  }).lean();
+  if (
+    !reservation ||
+    reservation.status === "consumed" ||
+    reservation.refundStatus === "processed"
+  ) {
+    return res.status(200).json(new ApiResponse(200, null, "Webhook acknowledged"));
+  }
+
+  const refundStatus =
+    typeof refund.status === "string"
+      ? refund.status.toLowerCase()
+      : event.slice("refund.".length);
+  const refundProcessed = refundStatus === "processed";
+  const refundFailed = event === "refund.failed" || refundStatus === "failed";
+  const update = {
+    status: refundProcessed ? "refunded" : "needs_reconciliation",
+    refundStatus,
+    refundId: refund.id,
+    refundError: refundFailed
+      ? refund.error_description || refund.error_reason || "Razorpay refund failed"
+      : null,
+    expiresAt: null,
+    refundClaimToken: null,
+    refundClaimedAt: null,
+  };
+
+  const updatedReservation = await OrderIdReservation.findOneAndUpdate(
+    {
+      _id: reservation._id,
+      status: { $ne: "consumed" },
+      refundStatus: refundProcessed || refundFailed
+        ? { $ne: "processed" }
+        : { $nin: ["failed", "processed"] },
+    },
+    { $set: update },
+    { new: true },
+  );
+
+  if (refundFailed && updatedReservation) {
+    console.error("[razorpay-webhook] Refund failed; reservation requires manual reconciliation:", {
+      orderId: reservation._id,
+      refundId: refund.id,
+      paymentId: refund.payment_id,
+    });
+  }
+  return res.status(200).json(new ApiResponse(200, null, "Webhook acknowledged"));
+});
+
 const generateUniqueOrderId = async (retries = CONFIG.orderIdRetries) => {
   const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, "");
   const cacheKey = `ORD${dateStr}`;
@@ -326,25 +1016,46 @@ const generateUniqueOrderId = async (retries = CONFIG.orderIdRetries) => {
         { $inc: { seq: 1 } },
         { upsert: true, new: true }
       );
-      return `${cacheKey}${String(doc.seq).padStart(3, "0")}`;
+      const counterOrderId = `${cacheKey}${String(doc.seq).padStart(3, "0")}`;
+      if (!(await Order.exists({ orderId: counterOrderId })) && (await reserveOrderId(counterOrderId))) {
+        return counterOrderId;
+      }
     } catch { /* fall through */ }
   }
 
+  let lastError = null;
   for (let i = 0; i < retries; i++) {
+    lastError = null;
     try {
       const suffix = `${String(Date.now()).slice(-3)}${crypto.randomInt(100, 1000)}`;
       const orderId = `${cacheKey}${suffix}`;
 
-      if (!(await Order.exists({ orderId }))) return orderId;
-    } catch (error) {
-      if (i === retries - 1) {
-        const timestamp = Date.now().toString().slice(-9);
-        const random = crypto.randomInt(100, 1000);
-        return `ORD${timestamp}${random}`;
+      if (!(await Order.exists({ orderId })) && (await reserveOrderId(orderId))) {
+        return orderId;
       }
+    } catch (error) {
+      lastError = error;
     }
     await new Promise((r) => setTimeout(r, 10 << i));
   }
+
+  for (let attempt = 0; attempt < retries; attempt++) {
+    lastError = null;
+    try {
+      const timestamp = Date.now().toString().slice(-9);
+      const random = crypto.randomInt(100, 1000);
+      const fallbackOrderId = `ORD${timestamp}${random}`;
+      if (
+        !(await Order.exists({ orderId: fallbackOrderId })) &&
+        (await reserveOrderId(fallbackOrderId))
+      ) {
+        return fallbackOrderId;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (lastError) throw lastError;
   throw new Error("Failed to generate order ID");
 };
 
@@ -778,22 +1489,78 @@ const isTransientTransactionError = (err) =>
       err?.code === 112,
   );
 
+const isUnknownCommitResult = (err) =>
+  Boolean(err?.errorLabels?.includes?.("UnknownTransactionCommitResult"));
+
 const isDuplicateOrderIdError = (err) =>
   err?.code === 11000 &&
   (!err?.keyPattern || Boolean(err.keyPattern.orderId));
 
+const commitWithRetry = async (session, deadlineMs = 10000) => {
+  const deadline = Date.now() + deadlineMs;
+  let backoffMs = 50;
+
+  while (true) {
+    try {
+      await session.commitTransaction();
+      return { committed: true };
+    } catch (err) {
+      if (
+        isUnknownCommitResult(err) &&
+        err?.code !== 50 &&
+        Date.now() + backoffMs <= deadline
+      ) {
+        await new Promise((r) => setTimeout(r, backoffMs));
+        backoffMs = Math.min(backoffMs * 2, 1000);
+        continue;
+      }
+      return { committed: false, error: err };
+    }
+  }
+};
+
 const runWithTransactionRetry = async (
   fn,
-  { maxAttempts = 3, retryDuplicateOrderId = false } = {},
+  {
+    maxAttempts = 3,
+    retryDuplicateOrderId = false,
+    commitDeadlineMs = 10000,
+    reconcile = null,
+  } = {},
 ) => {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const session = await mongoose.startSession();
     session.startTransaction();
+    const checkoutContext = {};
     try {
-      const result = await fn(session, attempt);
-      await session.commitTransaction();
-      return result;
+      const result = await fn(session, attempt, checkoutContext);
+      const commitOutcome = await commitWithRetry(session, commitDeadlineMs);
+      if (commitOutcome.committed) {
+        return result;
+      }
+
+      const commitErr = commitOutcome.error;
+      if (isUnknownCommitResult(commitErr)) {
+        // Do not replay fn when commit outcome is ambiguous; reconcile first using a stable identifier.
+        if (typeof reconcile === "function") {
+          try {
+            const reconciled = await reconcile(checkoutContext, result);
+            if (reconciled) return reconciled;
+          } catch (reconcileErr) {
+            console.error("[transaction] Could not reconcile an ambiguous commit:", {
+              error: reconcileErr.message,
+            });
+          }
+        }
+        throw commitErr;
+      }
+
+      throw commitErr;
     } catch (err) {
+      if (isUnknownCommitResult(err)) {
+        throw err;
+      }
+
       try {
         if (session.inTransaction()) {
           await session.abortTransaction();
@@ -970,20 +1737,18 @@ const populateOrder = (orderId) =>
 // WALLET DEBIT HELPER — safe, re-verifies balance inside session
 // ─────────────────────────────────────────────────────────────────────────────
 const debitWallet = async (customerId, walletRef, amountRupees, orderId, description, session) => {
-  const walletDoc = walletRef ?? (await Wallet.findByUserId(customerId));
+  let walletDoc = walletRef;
+  if (!walletDoc) {
+    walletDoc =
+      session && typeof Wallet.findOne === "function"
+        ? await Wallet.findOne({ userId: customerId }).session(session)
+        : await Wallet.findByUserId(customerId);
+  }
   if (!walletDoc) throw new Error("Wallet not found for debit");
   if (!walletDoc.isActive()) throw new Error("Wallet inactive");
 
   const amountInPaise = rupeeToPaise(amountRupees);
-  const currentBalance = await WalletTransaction.getCurrentBalance(walletDoc._id, session);
-
-  if (currentBalance < amountInPaise) {
-    throw new Error(
-      `Wallet balance insufficient: required ₹${amountRupees}, available ₹${currentBalance / 100}`
-    );
-  }
-
-  await WalletTransaction.createDebitTransaction(
+  const [debitTransaction] = await WalletTransaction.createDebitTransaction(
     walletDoc._id,
     "order_payment",
     orderId,
@@ -992,7 +1757,12 @@ const debitWallet = async (customerId, walletRef, amountRupees, orderId, descrip
     session
   );
 
-  return { walletId: walletDoc._id, amountInPaise, previousBalance: currentBalance };
+  return {
+    walletId: walletDoc._id,
+    amountInPaise,
+    previousBalance: debitTransaction.openingBalance,
+    newBalance: debitTransaction.closingBalance,
+  };
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1204,10 +1974,12 @@ export const addOrder = asyncHandler(async (req, res) => {
       const cashbackEligible = cashbackAmount > 0;
 
       const result = await runWithTransactionRetry(
-        async (session) => {
+        async (session, _attempt, checkoutContext) => {
+          const orderId = await generateUniqueOrderId();
+          checkoutContext.orderId = orderId;
+          await consumeOrderIdReservation(orderId, session);
           await updateStock(processedVegetables, "deduct", session);
 
-          const orderId = await generateUniqueOrderId();
           const created = await createOrderWithRetry(
             {
               orderId,
@@ -1253,7 +2025,14 @@ export const addOrder = asyncHandler(async (req, res) => {
 
           return created;
         },
-        { retryDuplicateOrderId: true }
+        {
+          retryDuplicateOrderId: true,
+          reconcile: async ({ orderId }) => {
+            if (!orderId) return null;
+            const existingOrder = await Order.findOne({ orderId }).lean();
+            return existingOrder ? { order: existingOrder, orderId: existingOrder.orderId } : null;
+          },
+        }
       );
 
       const populated = await populateOrder(result.order._id);
@@ -1261,7 +2040,7 @@ export const addOrder = asyncHandler(async (req, res) => {
 
       return res.json(new ApiResponse(201, populated, "Order placed with COD"));
     } catch (err) {
-      return res.status(500).json(new ApiResponse(500, null, err.message));
+      return res.status(err.statusCode || 500).json(new ApiResponse(err.statusCode || 500, null, err.message));
     }
   }
 
@@ -1286,24 +2065,6 @@ export const addOrder = asyncHandler(async (req, res) => {
     if (!wallet.isActive())
       return res.status(400).json(new ApiResponse(400, null, "Wallet inactive"));
 
-    // Pre-session balance check (early exit before stock deduction)
-    const currentBalance = await WalletTransaction.getCurrentBalance(wallet._id);
-    const amountInPaise = rupeeToPaise(totals.totalAmount);
-
-    if (currentBalance < amountInPaise) {
-      return res.status(400).json(
-        new ApiResponse(
-          400,
-          {
-            required: totals.totalAmount,
-            available: currentBalance / 100,
-            shortfall: (amountInPaise - currentBalance) / 100,
-          },
-          "Insufficient wallet balance"
-        )
-      );
-    }
-
     try {
       const completedOrderCount = await getWeeklyOrderCount(customerId);
       const cashbackAmount = calculateCashback(
@@ -1314,10 +2075,12 @@ export const addOrder = asyncHandler(async (req, res) => {
       const cashbackEligible = cashbackAmount > 0;
 
       const result = await runWithTransactionRetry(
-        async (session) => {
+        async (session, _attempt, checkoutContext) => {
+          const orderId = await generateUniqueOrderId();
+          checkoutContext.orderId = orderId;
+          await consumeOrderIdReservation(orderId, session);
           await updateStock(processedVegetables, "deduct", session);
 
-          const orderId = await generateUniqueOrderId();
           const created = await createOrderWithRetry(
             {
               orderId,
@@ -1342,7 +2105,7 @@ export const addOrder = asyncHandler(async (req, res) => {
             session
           );
 
-          await debitWallet(
+          const walletDebitResult = await debitWallet(
             customerId,
             wallet,
             totals.totalAmount,
@@ -1359,13 +2122,28 @@ export const addOrder = asyncHandler(async (req, res) => {
             { session }
           );
 
-          return created;
+          return { ...created, walletDebitResult };
         },
-        { retryDuplicateOrderId: true }
+        {
+          retryDuplicateOrderId: true,
+          reconcile: async ({ orderId }, txResult) => {
+            if (!orderId) return null;
+            const existingOrder = await Order.findOne({ orderId }).lean();
+            if (!existingOrder) return null;
+            return {
+              order: existingOrder,
+              orderId: existingOrder.orderId,
+              walletDebitResult: txResult?.walletDebitResult,
+            };
+          },
+        }
       );
 
       const populated = await populateOrder(result.order._id);
       await dispatchOrderJobs(populated, { cashback: cashbackEligible && cashbackAmount > 0 });
+
+      const { previousBalance, newBalance, amountInPaise: debitAmountInPaise } =
+        result.walletDebitResult;
 
       return res.json(
         new ApiResponse(
@@ -1373,33 +2151,55 @@ export const addOrder = asyncHandler(async (req, res) => {
           {
             ...populated,
             walletDebit: {
-              amount: totals.totalAmount,
-              previousBalance: currentBalance / 100,
-              newBalance: (currentBalance - amountInPaise) / 100,
+              amount: debitAmountInPaise / 100,
+              previousBalance: previousBalance / 100,
+              newBalance: newBalance / 100,
             },
           },
           "Order placed with wallet"
         )
       );
     } catch (error) {
-      return res.status(500).json(new ApiResponse(500, null, error.message));
+      return res.status(error.statusCode || 500).json(new ApiResponse(error.statusCode || 500, null, error.message));
     }
   }
 
   // ── ONLINE (Razorpay) ─────────────────────────────────────────────────────
   const orderId = await generateUniqueOrderId();
-  const razorpayOrder = await ensureRazorpayConfigured().orders.create({
-    amount: Math.round(finalPayableAmount * 100),
-    currency: "INR",
-    receipt: orderId,
-    payment_capture: 1,
-    // Store walletCreditUsed in Razorpay notes — verifyPayment reads from here
-    // so we never trust the client-sent value
-    notes: {
-      walletCreditUsed: String(walletCreditUsed),
-      orderId,
-    },
-  });
+  let razorpayOrder;
+  try {
+    razorpayOrder = await ensureRazorpayConfigured().orders.create({
+      amount: Math.round(finalPayableAmount * 100),
+      currency: "INR",
+      receipt: orderId,
+      payment_capture: 1,
+      // Store walletCreditUsed in Razorpay notes — verifyPayment reads from here
+      // so we never trust the client-sent value
+      notes: {
+        walletCreditUsed: String(walletCreditUsed),
+        orderId,
+      },
+    });
+  } catch (err) {
+    await releaseOrderIdReservation(orderId);
+    throw err;
+  }
+
+  try {
+    await OrderIdReservation.findOneAndUpdate(
+      { _id: orderId, status: "reserved" },
+      {
+        $set: {
+          razorpayOrderId: razorpayOrder.id,
+          quotedAmount: razorpayOrder.amount,
+          quotedCurrency: razorpayOrder.currency || "INR",
+        },
+      },
+      { new: true },
+    );
+  } catch (err) {
+    console.warn("[addOrder] Could not persist quote on reservation:", err.message);
+  }
 
   const completedOrderCount = await getWeeklyOrderCount(customerId);
   const cashbackAmount = calculateCashback(
@@ -1475,71 +2275,268 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     return res.status(400).json(new ApiResponse(400, null, "Invalid signature"));
 
   // ── Duplicate check ──────────────────────────────────────────────────────
-  const [paymentExists, orderIdExists] = await Promise.all([
+  const [paymentExists, orderIdExists, existingReservation] = await Promise.all([
     Order.exists({ razorpayPaymentId: razorpay_payment_id }),
     Order.exists({ orderId }),
+    OrderIdReservation.findById(orderId).lean(),
   ]);
+
+  if (paymentExists || existingReservation?.status === "consumed") {
+    const existingOrder = await Order.findOne({ razorpayPaymentId: razorpay_payment_id }).lean();
+    if (existingOrder) {
+      if (
+        existingOrder.orderId !== orderId ||
+        existingOrder.razorpayOrderId !== razorpay_order_id
+      ) {
+        return res.status(409).json(
+          new ApiResponse(409, null, "Payment is already bound to another order"),
+        );
+      }
+      const populated = await populateOrder(existingOrder._id);
+      return res.json(new ApiResponse(200, populated, "Payment already verified"));
+    }
+  }
 
   if (paymentExists)
     return res.status(400).json(new ApiResponse(400, null, "Payment already processed"));
-  if (orderIdExists)
+  if (existingReservation?.status === "needs_reconciliation") {
+    if (
+      existingReservation.razorpayOrderId !== razorpay_order_id ||
+      existingReservation.razorpayPaymentId !== razorpay_payment_id
+    ) {
+      return res.status(409).json(
+        new ApiResponse(409, null, "Order ID is already awaiting reconciliation for another payment"),
+      );
+    }
+    if (existingReservation.refundStatus === "failed") {
+      return res.status(202).json(
+        new ApiResponse(202, null, "Refund failed and requires manual reconciliation"),
+      );
+    }
+    if (
+      existingReservation.recoveryAction === "refund" ||
+      (existingReservation.recoveryAction !== "verify_payment" &&
+        existingReservation.refundStatus === "requested")
+    ) {
+      try {
+        const recovery = await recoverPaymentRefund({
+          orderId,
+          razorpayOrderId: razorpay_order_id,
+          razorpayPaymentId: razorpay_payment_id,
+          failureReason: existingReservation.failureReason,
+        });
+        if (recovery.refundProcessed) {
+          return res.status(400).json(
+            new ApiResponse(400, null, "Payment was refunded; the order was not created"),
+          );
+        }
+      } catch (recoveryErr) {
+        console.error("[verifyPayment] Refund recovery retry failed:", {
+          orderId,
+          error: recoveryErr.message,
+        });
+      }
+    }
+    return res
+      .status(202)
+      .json(new ApiResponse(202, null, "Payment is awaiting refund reconciliation"));
+  }
+  if (orderIdExists || ["consumed", "refunded"].includes(existingReservation?.status))
     return res.status(400).json(new ApiResponse(400, null, "Order ID already exists"));
-
-  const processed = await processOrderData(
-    customerInfo,
-    selectedBasket,
-    selectedVegetables,
-    orderType
-  );
-
-  if (processed.error)
-    return res.status(400).json(new ApiResponse(400, null, processed.error));
-
-  const { customerId, basketId, processedVegetables } = processed;
-
-  let basketPrice = null;
-  if (orderType === "basket") {
-    try {
-      basketPrice = await fetchBasketPrice(basketId);
-    } catch {
-      return res.status(404).json(new ApiResponse(404, null, "Basket not found"));
-    }
+  if (
+    existingReservation?.razorpayOrderId &&
+    existingReservation.razorpayOrderId !== razorpay_order_id
+  ) {
+    return res
+      .status(400)
+      .json(new ApiResponse(400, null, "Order ID does not match Razorpay order"));
   }
 
-  const subtotal =
-    orderType === "basket"
-      ? basketPrice
-      : processedVegetables.reduce((sum, i) => sum + i.subtotal, 0);
-
-  let couponId = null, couponDiscount = 0, validatedCode = null;
-  if (couponCode) {
-    try {
-      const v = await validateCoupon(couponCode, subtotal, customerId);
-      couponId = v.couponId;
-      couponDiscount = v.couponDiscount;
-      validatedCode = v.validatedCouponCode;
-    } catch (err) {
-      console.warn(`[verifyPayment] Coupon '${couponCode}' failed after payment: ${err.message}`);
-    }
+  // A failed gateway fetch is retryable, not proof of payment. Preserve the signed
+  // verification identifiers on the unconsumed reservation before returning 502.
+  let rzpOrder;
+  try {
+    rzpOrder = await ensureRazorpayConfigured().orders.fetch(razorpay_order_id);
+  } catch (err) {
+    console.error("[verifyPayment] Failed to fetch Razorpay order:", err.message);
+    await preservePendingVerification({
+      orderId,
+      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+      reason: "Failed to verify Razorpay order",
+    });
+    return res
+      .status(err.statusCode || 502)
+      .json(new ApiResponse(err.statusCode || 502, null, "Failed to verify Razorpay order"));
   }
 
-  const totals = calculateOrderTotal(processedVegetables, basketPrice, orderType, couponDiscount);
+  const rzpNotesOrderId = rzpOrder?.notes?.orderId;
+  const rzpReceipt = rzpOrder?.receipt;
+  const hasBoundOrderId = Boolean(rzpNotesOrderId || rzpReceipt);
+  const matchesOrderId =
+    hasBoundOrderId &&
+    (rzpNotesOrderId == null || rzpNotesOrderId === orderId) &&
+    (rzpReceipt == null || rzpReceipt === orderId);
 
-  // ── Read wallet credit from Razorpay notes (secure — not from client) ────
+  if (!rzpOrder || !matchesOrderId) {
+    return res
+      .status(400)
+      .json(new ApiResponse(400, null, "Order ID does not match Razorpay order"));
+  }
+
+  let payment;
+  try {
+    payment = await ensureRazorpayConfigured().payments.fetch(razorpay_payment_id);
+  } catch (err) {
+    console.error("[verifyPayment] Failed to fetch captured Razorpay payment:", err.message);
+    await preservePendingVerification({
+      orderId,
+      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+      reason: "Failed to verify Razorpay payment",
+    });
+    return res.status(err.statusCode || 502).json(
+      new ApiResponse(err.statusCode || 502, null, "Failed to verify Razorpay payment"),
+    );
+  }
+  if (payment?.order_id !== razorpay_order_id) {
+    return res.status(400).json(
+      new ApiResponse(400, null, "Payment does not match Razorpay order"),
+    );
+  }
+  if (payment?.status === "refunded") {
+    return res.status(400).json(
+      new ApiResponse(400, null, "Payment was refunded; the order was not created"),
+    );
+  }
+  if (payment?.status === "failed") {
+    return res.status(400).json(
+      new ApiResponse(400, null, "Payment failed"),
+    );
+  }
+  if (payment?.status !== "captured") {
+    return res.status(202).json(
+      new ApiResponse(202, null, "Payment capture is not confirmed yet"),
+    );
+  }
+  if (
+    !Number.isInteger(payment.amount) ||
+    payment.amount <= 0 ||
+    payment.amount !== rzpOrder.amount ||
+    payment.currency !== rzpOrder.currency ||
+    rzpOrder.currency !== "INR" ||
+    (existingReservation?.quotedAmount != null &&
+      payment.amount !== existingReservation.quotedAmount) ||
+    (existingReservation?.quotedCurrency != null &&
+      payment.currency !== existingReservation.quotedCurrency)
+  ) {
+    const amountError = new Error("Captured payment does not match the checkout quote");
+    amountError.statusCode = 400;
+    amountError.code = "PAYMENT_AMOUNT_MISMATCH";
+    const recovery = await handleVerifyPaymentFailure({
+      err: amountError,
+      orderId,
+      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+    });
+    if (recovery?.existingOrder) {
+      const populated = await populateOrder(recovery.existingOrder._id);
+      return res.json(new ApiResponse(200, populated, "Payment already verified"));
+    }
+    if (recovery?.orderMismatch) {
+      return res.status(409).json(
+        new ApiResponse(409, null, "Payment is already bound to another order"),
+      );
+    }
+    return res.status(400).json(new ApiResponse(400, null, amountError.message));
+  }
+
+  let customerId, basketId, processedVegetables, couponId = null;
+  let couponDiscount = 0, validatedCode = null, basketPrice = null, totals;
   let walletCreditUsed = 0;
-  let finalPayableAmount = totals.totalAmount;
+  let finalPayableAmount;
+
+  const recoverPreparationFailure = async (err) => {
+    const recovery = await handleVerifyPaymentFailure({
+      err,
+      orderId,
+      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+    });
+    if (recovery?.existingOrder) {
+      const populated = await populateOrder(recovery.existingOrder._id);
+      return res.json(new ApiResponse(200, populated, "Payment already verified"));
+    }
+    if (recovery?.orderMismatch) {
+      return res.status(409).json(
+        new ApiResponse(409, null, "Payment is already bound to another order"),
+      );
+    }
+    return res.status(err.statusCode || 400).json(
+      new ApiResponse(err.statusCode || 400, null, err.message),
+    );
+  };
 
   try {
-    const rzpOrder = await ensureRazorpayConfigured().orders.fetch(razorpay_order_id);
-    const lockedCredit = parseFloat(rzpOrder.notes?.walletCreditUsed || "0");
-    if (!isNaN(lockedCredit) && lockedCredit > 0) {
-      walletCreditUsed = lockedCredit;
-      finalPayableAmount = Math.max(0, totals.totalAmount - walletCreditUsed);
+    const processed = await processOrderData(
+      customerInfo,
+      selectedBasket,
+      selectedVegetables,
+      orderType,
+    );
+    if (processed.error) {
+      const error = new Error(processed.error);
+      error.statusCode = 400;
+      throw error;
+    }
+    ({ customerId, basketId, processedVegetables } = processed);
+
+    if (orderType === "basket") {
+      try {
+        basketPrice = await fetchBasketPrice(basketId);
+      } catch {
+        const error = new Error("Basket not found");
+        error.statusCode = 404;
+        throw error;
+      }
+    }
+
+    const subtotal = orderType === "basket"
+      ? basketPrice
+      : processedVegetables.reduce((sum, item) => sum + item.subtotal, 0);
+
+    if (couponCode) {
+      try {
+        const coupon = await validateCoupon(couponCode, subtotal, customerId);
+        couponId = coupon.couponId;
+        couponDiscount = coupon.couponDiscount;
+        validatedCode = coupon.validatedCouponCode;
+      } catch (err) {
+        console.warn(`[verifyPayment] Coupon '${couponCode}' failed after payment: ${err.message}`);
+      }
+    }
+
+    totals = calculateOrderTotal(processedVegetables, basketPrice, orderType, couponDiscount);
+    const lockedCredit = Number(rzpOrder.notes?.walletCreditUsed || 0);
+    if (!Number.isFinite(lockedCredit) || lockedCredit < 0) {
+      const error = new Error("Invalid wallet credit in checkout quote");
+      error.statusCode = 400;
+      throw error;
+    }
+    walletCreditUsed = lockedCredit;
+    finalPayableAmount = Math.max(0, totals.totalAmount - walletCreditUsed);
+
+    if (Math.round(finalPayableAmount * 100) !== rzpOrder.amount) {
+      const error = new Error("Order total no longer matches the checkout quote");
+      error.statusCode = 400;
+      error.code = "PAYMENT_AMOUNT_MISMATCH";
+      throw error;
     }
   } catch (err) {
-    console.error("[verifyPayment] Could not fetch Razorpay notes — proceeding without wallet credit", err.message);
+    return recoverPreparationFailure(err);
   }
 
+  let orderCommitted = false;
   try {
     const completedOrderCount = await getWeeklyOrderCount(customerId);
     const cashbackAmount = calculateCashback(
@@ -1550,7 +2547,9 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     const cashbackEligible = cashbackAmount > 0;
 
     const result = await runWithTransactionRetry(
-      async (session) => {
+      async (session, _attempt, checkoutContext) => {
+        checkoutContext.orderId = orderId;
+        await consumeOrderIdReservation(orderId, session);
         await updateStock(processedVegetables, "deduct", session);
 
         const created = await createOrderWithRetry(
@@ -1600,8 +2599,24 @@ export const verifyPayment = asyncHandler(async (req, res) => {
 
         return created;
       },
-      { retryDuplicateOrderId: false }
+      {
+        retryDuplicateOrderId: false,
+        reconcile: async () => {
+          const existingOrder = await Order.findOne({
+            $or: [{ orderId }, { razorpayPaymentId: razorpay_payment_id }],
+          }).lean();
+          if (
+            existingOrder?.orderId === orderId &&
+            existingOrder?.razorpayOrderId === razorpay_order_id &&
+            existingOrder?.razorpayPaymentId === razorpay_payment_id
+          ) {
+            return { order: existingOrder, orderId: existingOrder.orderId };
+          }
+          return null;
+        },
+      }
     );
+    orderCommitted = true;
 
     const populated = await populateOrder(result.order._id);
     await dispatchOrderJobs(populated, { cashback: cashbackEligible && cashbackAmount > 0 });
@@ -1609,7 +2624,31 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     res.json(new ApiResponse(200, populated, "Payment verified"));
   } catch (err) {
     console.error("verifyPayment failed:", err.message, err.stack);
-    return res.status(500).json(new ApiResponse(500, null, err.message));
+    if (!orderCommitted) {
+      try {
+        const recovery = await handleVerifyPaymentFailure({
+          err,
+          orderId,
+          razorpayOrderId: razorpay_order_id,
+          razorpayPaymentId: razorpay_payment_id,
+        });
+        if (recovery?.existingOrder) {
+          const populated = await populateOrder(recovery.existingOrder._id);
+          return res.json(new ApiResponse(200, populated, "Payment already verified"));
+        }
+        if (recovery?.orderMismatch) {
+          return res.status(409).json(
+            new ApiResponse(409, null, "Payment is already bound to another order"),
+          );
+        }
+      } catch (recoveryErr) {
+        console.error("[verifyPayment] Payment recovery failed:", {
+          orderId,
+          error: recoveryErr.message,
+        });
+      }
+    }
+    return res.status(err.statusCode || 500).json(new ApiResponse(err.statusCode || 500, null, err.message));
   }
 });
 

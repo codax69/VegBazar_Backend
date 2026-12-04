@@ -28,7 +28,12 @@ app.disable("x-powered-by");
 app.set("trust proxy", 1);
 /* ================= CORE MIDDLEWARE ================= */
 app.use(compression());
-app.use(json({ limit: "2mb" }));
+app.use(json({
+  limit: "2mb",
+  verify: (req, _res, buffer) => {
+    req.rawBody = Buffer.from(buffer);
+  },
+}));
 app.use(urlencoded({ limit: "2mb", extended: true }));
 app.use(cookieParser());
 app.use(express.static("public"));
