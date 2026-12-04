@@ -792,7 +792,12 @@ const createOrderWithRetry = async (data, maxRetries = CONFIG.orderIdRetries, se
         continue;
       }
 
-      console.error("Order creation failed:", err.name, err.code);
+      console.error("Order creation failed:", {
+        name: err.name,
+        code: err.code,
+        message: err.message,
+        errorLabels: err.errorLabels,
+      });
 
       if (err.code === 121 && err.errInfo)
         console.error("MongoDB $jsonSchema validation:", JSON.stringify(err.errInfo, null, 2));

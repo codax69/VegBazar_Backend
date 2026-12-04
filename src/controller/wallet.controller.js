@@ -19,10 +19,21 @@ import mongoose from "mongoose";
 export const getWallet = asyncHandler(async (req, res) => {
   const userId = req.user.id;
 
-  const wallet = await Wallet.findByUserId(userId);
-
-  if (!wallet) {
-    throw new ApiError(404, "Wallet not found");
+  let wallet;
+  try {
+    wallet = await Wallet.findOneAndUpdate(
+      { userId },
+      { $setOnInsert: { userId } },
+      { new: true, upsert: true, setDefaultsOnInsert: true },
+    );
+  } catch (err) {
+    if (err?.code !== 11000) {
+      throw err;
+    }
+    wallet = await Wallet.findByUserId(userId);
+    if (!wallet) {
+      throw err;
+    }
   }
 
   const balance = await WalletTransaction.getCurrentBalance(wallet._id);
