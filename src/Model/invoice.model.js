@@ -78,6 +78,20 @@ const invoiceSchema = new mongoose.Schema(
     emailMessageId: { type: String },
 
     notes: { type: String },
+    refundedPaise: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: Number.isInteger,
+    },
+    creditNotes: [
+      {
+        refundId: { type: String, required: true },
+        amountPaise: { type: Number, required: true, min: 1, validate: Number.isInteger },
+        reason: { type: String, required: true },
+        issuedAt: { type: Date, default: Date.now },
+      },
+    ],
     generatedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

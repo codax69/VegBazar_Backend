@@ -256,8 +256,12 @@ export const addVegetable = asyncHandler(async (req, res) => {
       })),
     };
 
-    vegetableData.stockPieces = parseFloat(stockPieces);
-    vegetableData.outOfStock = parseFloat(stockPieces) === 0;
+    const piecesInt = Math.round(parseFloat(stockPieces));
+    vegetableData.stockPieces = piecesInt;
+    vegetableData.stockPiecesOnHand = piecesInt;
+    vegetableData.stockPiecesReserved = 0;
+    vegetableData.stockPiecesAvailable = piecesInt;
+    vegetableData.outOfStock = piecesInt === 0;
 
     vegetableData.prices = {
       weight1kg: 0,
@@ -272,6 +276,9 @@ export const addVegetable = asyncHandler(async (req, res) => {
       weight100g: 0,
     };
     vegetableData.stockKg = 0;
+    vegetableData.stockGramsOnHand = 0;
+    vegetableData.stockGramsReserved = 0;
+    vegetableData.stockGramsAvailable = 0;
   } else {
     if (price1kg === undefined || marketPrice1kg === undefined || stockKg === undefined) {
       return res.status(400).json(new ApiResponse(400, null, "Missing required fields: price1kg, marketPrice1kg, stockKg"));
@@ -290,13 +297,20 @@ export const addVegetable = asyncHandler(async (req, res) => {
     }
 
     const stockValue = parseFloat(stockKg);
+    const gramsInt = Math.round(stockValue * 1000);
 
     vegetableData.prices = calculatePrices(price1kg);
     vegetableData.marketPrices = calculateMarketPrices(marketPrice1kg);
     vegetableData.stockKg = stockValue;
-    vegetableData.outOfStock = stockValue < 0.25;
+    vegetableData.stockGramsOnHand = gramsInt;
+    vegetableData.stockGramsReserved = 0;
+    vegetableData.stockGramsAvailable = gramsInt;
+    vegetableData.outOfStock = gramsInt < 250;
     vegetableData.setPricing = { enabled: false, sets: [] };
     vegetableData.stockPieces = 0;
+    vegetableData.stockPiecesOnHand = 0;
+    vegetableData.stockPiecesReserved = 0;
+    vegetableData.stockPiecesAvailable = 0;
   }
 
   const vegetable = new Vegetable(vegetableData);
@@ -370,10 +384,24 @@ export const updateVegetable = asyncHandler(async (req, res) => {
         if (isNaN(stockPieces) || parseFloat(stockPieces) < 0) {
           return res.status(400).json(new ApiResponse(400, null, "Valid stockPieces required"));
         }
-        updateData.stockPieces = parseFloat(stockPieces);
-        updateData.outOfStock = parseFloat(stockPieces) === 0;
+        const piecesInt = Math.round(parseFloat(stockPieces));
+        const reservedPieces = existingVeg.stockPiecesReserved || 0;
+        if (piecesInt < reservedPieces) {
+          return res.status(409).json(new ApiResponse(409, null, `STOCK_BELOW_RESERVED: cannot set stockPieces (${piecesInt}) below reserved (${reservedPieces})`));
+        }
+        const availablePieces = piecesInt - reservedPieces;
+        updateData.stockPieces = availablePieces;
+        updateData.stockPiecesOnHand = piecesInt;
+        updateData.stockPiecesAvailable = availablePieces;
+        updateData.outOfStock = availablePieces === 0;
       } else {
+        const reservedPieces = existingVeg.stockPiecesReserved || 0;
+        if (reservedPieces > 0) {
+          return res.status(409).json(new ApiResponse(409, null, `STOCK_BELOW_RESERVED: cannot reset stockPieces below reserved (${reservedPieces})`));
+        }
         updateData.stockPieces = 0;
+        updateData.stockPiecesOnHand = 0;
+        updateData.stockPiecesAvailable = 0;
         updateData.outOfStock = true;
       }
 
@@ -385,12 +413,22 @@ export const updateVegetable = asyncHandler(async (req, res) => {
         }
 
         const stockValue = parseFloat(stockKg);
+        const gramsInt = Math.round(stockValue * 1000);
+        const reservedGrams = existingVeg.stockGramsReserved || 0;
+        if (gramsInt < reservedGrams) {
+          return res.status(409).json(new ApiResponse(409, null, `STOCK_BELOW_RESERVED: cannot set stockKg (${stockValue}) below reserved (${reservedGrams / 1000}kg)`));
+        }
+        const availableGrams = gramsInt - reservedGrams;
         updateData.prices = calculatePrices(price1kg);
         updateData.marketPrices = calculateMarketPrices(marketPrice1kg);
-        updateData.stockKg = stockValue;
-        updateData.outOfStock = stockValue < 0.25;
+        updateData.stockKg = Number((availableGrams / 1000).toFixed(3));
+        updateData.stockGramsOnHand = gramsInt;
+        updateData.stockGramsAvailable = availableGrams;
+        updateData.outOfStock = availableGrams < 250;
         updateData.setPricing = { enabled: false, sets: [] };
         updateData.stockPieces = 0;
+        updateData.stockPiecesOnHand = 0;
+        updateData.stockPiecesAvailable = 0;
       } else {
         updateData.setPricing = { enabled: false, sets: [] };
         updateData.stockPieces = 0;
@@ -430,8 +468,16 @@ export const updateVegetable = asyncHandler(async (req, res) => {
         if (isNaN(stockPieces) || parseFloat(stockPieces) < 0) {
           return res.status(400).json(new ApiResponse(400, null, "Valid stockPieces required"));
         }
-        updateData.stockPieces = parseFloat(stockPieces);
-        updateData.outOfStock = parseFloat(stockPieces) === 0;
+        const piecesInt = Math.round(parseFloat(stockPieces));
+        const reservedPieces = existingVeg.stockPiecesReserved || 0;
+        if (piecesInt < reservedPieces) {
+          return res.status(409).json(new ApiResponse(409, null, `STOCK_BELOW_RESERVED: cannot set stockPieces (${piecesInt}) below reserved (${reservedPieces})`));
+        }
+        const availablePieces = piecesInt - reservedPieces;
+        updateData.stockPieces = availablePieces;
+        updateData.stockPiecesOnHand = piecesInt;
+        updateData.stockPiecesAvailable = availablePieces;
+        updateData.outOfStock = availablePieces === 0;
       }
     } else {
       if (price1kg !== undefined) {
@@ -453,8 +499,16 @@ export const updateVegetable = asyncHandler(async (req, res) => {
           return res.status(400).json(new ApiResponse(400, null, "Stock must be non-negative"));
         }
         const stockValue = parseFloat(stockKg);
-        updateData.stockKg = stockValue;
-        updateData.outOfStock = stockValue < 0.25;
+        const gramsInt = Math.round(stockValue * 1000);
+        const reservedGrams = existingVeg.stockGramsReserved || 0;
+        if (gramsInt < reservedGrams) {
+          return res.status(409).json(new ApiResponse(409, null, `STOCK_BELOW_RESERVED: cannot set stockKg (${stockValue}) below reserved (${reservedGrams / 1000}kg)`));
+        }
+        const availableGrams = gramsInt - reservedGrams;
+        updateData.stockKg = Number((availableGrams / 1000).toFixed(3));
+        updateData.stockGramsOnHand = gramsInt;
+        updateData.stockGramsAvailable = availableGrams;
+        updateData.outOfStock = availableGrams < 250;
       }
     }
   }

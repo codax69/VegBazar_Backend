@@ -28,10 +28,29 @@ app.disable("x-powered-by");
 app.set("trust proxy", 1);
 /* ================= CORE MIDDLEWARE ================= */
 app.use(compression());
+// Capture raw body for Razorpay webhook routes BEFORE global JSON parser so malformed
+// JSON or content-type quirks still reach signature verification and logging.
+const rawWebhookMiddleware = [
+  express.raw({ type: "application/json", limit: "2mb" }),
+  (req, _res, next) => {
+    if (Buffer.isBuffer(req.body)) {
+      req.rawBody = req.body;
+      try {
+        req.body = JSON.parse(req.body.toString("utf8"));
+      } catch {
+        req.rawBodyMalformedJson = true;
+        req.body = null;
+      }
+    }
+    next();
+  },
+];
+app.use("/api/orders/razorpay-webhook", ...rawWebhookMiddleware);
+app.use("/api/payments/webhook", ...rawWebhookMiddleware);
 app.use(json({
   limit: "2mb",
   verify: (req, _res, buffer) => {
-    req.rawBody = Buffer.from(buffer);
+    if (!req.rawBody) req.rawBody = Buffer.from(buffer);
   },
 }));
 app.use(urlencoded({ limit: "2mb", extended: true }));
@@ -51,7 +70,7 @@ app.use((req, res, next) => {
   );
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type, Authorization, X-Requested-With",
+    "Content-Type, Authorization, X-Requested-With, Idempotency-Key, X-Idempotency-Key",
   );
 
   if (req.method === "OPTIONS") {
@@ -92,12 +111,14 @@ import reportRoutes from "./src/routes/report.routes.js";
 import basketRoutes from "./src/routes/basket.routes.js";
 import walletRoutes from "./src/routes/wallet.routes.js";
 import aiRoutes from "./src/routes/ai.routes.js";
+import paymentReliabilityRoutes from "./src/routes/paymentReliability.routes.js";
 
 // Sensitive
 app.use("/api/auth", authRoutes);
 
 app.use("/api/vegetables", vegetableRoutes);
 app.use("/api/orders", orderRoutes);
+app.use("/api/payments", paymentReliabilityRoutes);
 app.use("/api/cart", cartRoutes);
 app.use("/api/wallet", walletRoutes);
 app.use("/api/coupons", couponRoutes);

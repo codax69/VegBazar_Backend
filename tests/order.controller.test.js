@@ -80,6 +80,7 @@ jest.unstable_mockModule("crypto", () => {
       ...actual,
       randomInt: mockRandomInt,
       createHmac: actual.createHmac,
+      timingSafeEqual: actual.timingSafeEqual,
     },
   };
 });
@@ -181,6 +182,10 @@ jest.unstable_mockModule("../src/controller/invoice.controller.js", () => ({
   sendInvoiceEmail: jest.fn().mockResolvedValue(undefined),
 }));
 
+jest.unstable_mockModule("../src/services/outboxWorker.service.js", () => ({
+  enqueueOutboxJob: jest.fn().mockResolvedValue({ created: true }),
+}));
+
 const {
   addOrder,
   verifyPayment,
@@ -259,7 +264,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockImplementation(async (id) => ({
       id,
       receipt: req.body.orderId,
-      amount: req.body.couponCode ? 6000 : 7000,
+      amount: req.body.couponCode ? 7000 : 8000,
       currency: "INR",
       notes: { orderId: req.body.orderId, walletCreditUsed: "0" },
     }));
@@ -267,7 +272,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
       id,
       order_id: req.body.razorpay_order_id,
       status: "captured",
-      amount: req.body.couponCode ? 6000 : 7000,
+      amount: req.body.couponCode ? 7000 : 8000,
       currency: "INR",
     }));
     mockRazorpayFetchMultipleRefund.mockResolvedValue({ items: [] });
@@ -469,10 +474,10 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     const walletObj = { _id: "wallet_1", isActive: () => true };
     mockWalletFindByUserId.mockResolvedValue(walletObj);
     mockWalletFindOneAndUpdate.mockResolvedValue(walletObj);
-    // Total is 50 (weight1kg) + 20 (DELIVERY_CHARGES = 2000 paise) = 70 (7000 paise)
+    // Total is 50 (weight1kg) + 30 (DELIVERY_CHARGES = 3000 paise) = 80 (8000 paise)
     mockGetCurrentBalance.mockResolvedValueOnce(50000);
     mockCreateDebitTransaction.mockResolvedValueOnce([
-      { _id: "txn_1", openingBalance: 20000, closingBalance: 13000 },
+      { _id: "txn_1", openingBalance: 20000, closingBalance: 12000 },
     ]);
 
     const createdDoc = { _id: "ord_wallet_1", orderId: "ORD261205123888" };
@@ -487,9 +492,9 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
         statusCode: 201,
         data: expect.objectContaining({
           walletDebit: {
-            amount: 70,
+            amount: 80,
             previousBalance: 200,
-            newBalance: 130,
+            newBalance: 120,
           },
         }),
       }),
@@ -660,7 +665,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockResolvedValueOnce({
       id: rzpOrderId,
       receipt: boundOrderId,
-      amount: 7000,
+      amount: 8000,
       currency: "INR",
       notes: { orderId: boundOrderId, walletCreditUsed: "0" },
     });
@@ -971,7 +976,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockResolvedValueOnce({
       id: rzpOrderId,
       receipt: boundOrderId,
-      amount: 6000,
+      amount: 7000,
       currency: "INR",
       notes: { orderId: boundOrderId, walletCreditUsed: "0" },
     });
@@ -1102,7 +1107,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockResolvedValueOnce({
       id: rzpOrderId,
       receipt: boundOrderId,
-      amount: 6000,
+      amount: 7000,
       currency: "INR",
       notes: { orderId: boundOrderId, walletCreditUsed: "0" },
     });
@@ -1207,7 +1212,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockResolvedValueOnce({
       id: rzpOrderId,
       receipt: boundOrderId,
-      amount: 7000,
+      amount: 8000,
       currency: "INR",
       notes: { orderId: boundOrderId, walletCreditUsed: "0" },
     });
@@ -1395,7 +1400,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockResolvedValueOnce({
       id: rzpOrderId,
       receipt: boundOrderId,
-      amount: 6000,
+      amount: 7000,
       currency: "INR",
       notes: { orderId: boundOrderId, walletCreditUsed: "0" },
     });
@@ -1544,7 +1549,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockResolvedValueOnce({
       id: rzpOrderId,
       receipt: boundOrderId,
-      amount: 7000,
+      amount: 8000,
       currency: "INR",
       notes: { orderId: boundOrderId, walletCreditUsed: "0" },
     });
@@ -1552,7 +1557,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
       id: rzpPaymentId,
       order_id: rzpOrderId,
       status: "captured",
-      amount: 7000,
+      amount: 8000,
       currency: "INR",
     });
     mockVegFind.mockReturnValueOnce({ lean: jest.fn().mockResolvedValue([]) });
@@ -1592,7 +1597,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockResolvedValueOnce({
       id: rzpOrderId,
       receipt: boundOrderId,
-      amount: 7000,
+      amount: 8000,
       currency: "INR",
       notes: { orderId: boundOrderId, walletCreditUsed: "0" },
     });
@@ -1640,7 +1645,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockResolvedValue({
       id: rzpOrderId,
       receipt: boundOrderId,
-      amount: 7000,
+      amount: 8000,
       currency: "INR",
       notes: { orderId: boundOrderId, walletCreditUsed: "0" },
     });
@@ -1648,7 +1653,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
       id: rzpPaymentId,
       order_id: rzpOrderId,
       status: "captured",
-      amount: 7000,
+      amount: 8000,
       currency: "INR",
     });
 
@@ -1812,7 +1817,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
       mockRazorpayOrdersFetch.mockResolvedValueOnce({
         id: rzpOrderId,
         receipt: boundOrderId,
-        amount: 7000,
+        amount: 8000,
         currency: "INR",
         notes: { orderId: boundOrderId, walletCreditUsed: "0" },
       });
@@ -1820,7 +1825,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
         id: rzpPaymentId,
         order_id: rzpOrderId,
         status: "captured",
-        amount: 7000,
+        amount: 8000,
         currency: "INR",
       });
 
@@ -2009,7 +2014,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockResolvedValueOnce({
       id: rzpOrderId,
       receipt: boundOrderId,
-      amount: 7000,
+      amount: 8000,
       currency: "INR",
       notes: { orderId: boundOrderId, walletCreditUsed: "0" },
     });
@@ -2017,7 +2022,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
       id: rzpPaymentId,
       order_id: rzpOrderId,
       status: "captured",
-      amount: 7000,
+      amount: 8000,
       currency: "INR",
     });
     mockReservationFindOneAndUpdate.mockResolvedValueOnce({
@@ -2058,7 +2063,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     mockRazorpayOrdersFetch.mockResolvedValueOnce({
       id: rzpOrderId,
       receipt: boundOrderId,
-      amount: 5000, // quote was 50, now Tomato price (50) + delivery (20) = 70 (7000 paise)
+      amount: 5000, // quote was 50, now Tomato price (50) + delivery (30) = 80 (8000 paise)
       currency: "INR",
       notes: { orderId: boundOrderId, walletCreditUsed: "0" },
     });

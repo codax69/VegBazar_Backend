@@ -1,6 +1,14 @@
 import Vegetable from "../Model/vegetable.model.js";
 import Cart from "../Model/cart.model.js";
 import Order from "../Model/order.model.js";
+import { DELIVERY_CHARGES } from "../../const.js";
+
+const WEIGHT_TO_KG = new Map([
+  ["1kg", 1],
+  ["500g", 0.5],
+  ["250g", 0.25],
+  ["100g", 0.1],
+]);
 
 // Compressed tool schemas for minimal token consumption
 export const aiToolSchemas = [
@@ -232,13 +240,6 @@ export const executePlaceOrder = async (userId, { shippingAddress, paymentMethod
     return { error: "Cart is empty." };
   }
 
-  for (const item of cart.items) {
-    const product = await Vegetable.findById(item.product._id);
-    if (!product || product.outOfStock || product.stockKg < item.quantity) {
-      return { error: `Item ${item.product?.name || "in cart"} is out of stock.` };
-    }
-  }
-
   const selectedVegetables = cart.items.map((item) => ({
     vegetable: item.product._id,
     weight: item.weight || "1kg",
@@ -247,11 +248,53 @@ export const executePlaceOrder = async (userId, { shippingAddress, paymentMethod
     subtotal: item.totalPrice,
   }));
 
+  // Atomically reserve stock with $gte guard and proper weight/set conversion
+  const deducted = [];
+  for (const item of cart.items) {
+    const product = await Vegetable.findById(item.product._id);
+    if (!product || product.outOfStock) {
+      return { error: `Item ${item.product?.name || "in cart"} is out of stock.` };
+    }
+    const weight = item.weight || "1kg";
+    const isSet = product.setPricing?.enabled || weight.startsWith("set");
+    if (isSet) {
+      const setIdx = parseInt(weight.replace(/^set/, ""), 10) || 0;
+      const setQty = product.setPricing?.sets?.[setIdx]?.quantity || 1;
+      const pieces = setQty * item.quantity;
+      const updated = await Vegetable.findOneAndUpdate(
+        { _id: item.product._id, stockPieces: { $gte: pieces } },
+        { $inc: { stockPieces: -pieces } },
+        { new: true },
+      );
+      if (!updated) {
+        for (const d of deducted) {
+          await Vegetable.findByIdAndUpdate(d.id, { $inc: { [d.field]: d.amount } });
+        }
+        return { error: `Item ${product.name || "in cart"} is out of stock.` };
+      }
+      deducted.push({ id: item.product._id, field: "stockPieces", amount: pieces });
+    } else {
+      const kg = (WEIGHT_TO_KG.get(weight) ?? 1) * item.quantity;
+      const updated = await Vegetable.findOneAndUpdate(
+        { _id: item.product._id, stockKg: { $gte: kg } },
+        { $inc: { stockKg: -kg } },
+        { new: true },
+      );
+      if (!updated) {
+        for (const d of deducted) {
+          await Vegetable.findByIdAndUpdate(d.id, { $inc: { [d.field]: d.amount } });
+        }
+        return { error: `Item ${product.name || "in cart"} is out of stock.` };
+      }
+      deducted.push({ id: item.product._id, field: "stockKg", amount: kg });
+    }
+  }
+
   const vegetablesTotal = selectedVegetables.reduce((sum, item) => sum + item.subtotal, 0);
   const subtotalAfterDiscount = vegetablesTotal;
-  const deliveryCharges = cart.deliveryCharges || 20;
+  const deliveryCharges = cart.deliveryCharges ?? DELIVERY_CHARGES / 100;
   const totalAmount = subtotalAfterDiscount + deliveryCharges;
-  const generatedOrderId = `ORD-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+  const generatedOrderId = `ORD${Date.now().toString().slice(-9)}${Math.floor(100 + Math.random() * 900)}`;
 
   const order = new Order({
     orderType: "custom",
@@ -270,12 +313,13 @@ export const executePlaceOrder = async (userId, { shippingAddress, paymentMethod
     specialInstructions: shippingAddress || "Placed via AI Assistant",
   });
 
-  await order.save();
-
-  for (const item of cart.items) {
-    await Vegetable.findByIdAndUpdate(item.product._id, {
-      $inc: { stockKg: -item.quantity },
-    });
+  try {
+    await order.save();
+  } catch (err) {
+    for (const d of deducted) {
+      await Vegetable.findByIdAndUpdate(d.id, { $inc: { [d.field]: d.amount } });
+    }
+    throw err;
   }
 
   await cart.clearCart();

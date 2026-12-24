@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { DELIVERY_CHARGES } from "../../const.js";
 
 const orderSchema = new mongoose.Schema(
   {
@@ -230,6 +231,143 @@ const orderSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+
+    // ===== Phase 1B Additive Reliability Fields =====
+    canonicalStatus: {
+      type: String,
+      enum: [
+        "pending_payment",
+        "confirmed",
+        "packing",
+        "out_for_delivery",
+        "delivered",
+        "expired",
+        "cancelled",
+        "needs_review",
+        "legacy_unverified",
+      ],
+      default: null,
+    },
+
+    clientIdempotencyKey: {
+      type: String,
+      trim: true,
+    },
+
+    appliedPaymentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Payment",
+      default: null,
+    },
+
+    onlinePayablePaise: {
+      type: Number,
+      min: 0,
+      validate: {
+        validator: (v) => v == null || Number.isInteger(v),
+        message: "onlinePayablePaise must be an integer",
+      },
+      default: null,
+    },
+
+    walletCreditPaise: {
+      type: Number,
+      min: 0,
+      validate: {
+        validator: (v) => v == null || Number.isInteger(v),
+        message: "walletCreditPaise must be an integer",
+      },
+      default: null,
+    },
+
+    grossTotalPaise: {
+      type: Number,
+      min: 0,
+      validate: {
+        validator: (v) => v == null || Number.isInteger(v),
+        message: "grossTotalPaise must be an integer",
+      },
+      default: null,
+    },
+
+    deliveryDate: {
+      type: String, // IST YYYY-MM-DD
+      default: null,
+    },
+
+    cutoffAtUtc: {
+      type: Date,
+      default: null,
+    },
+
+    slotEndAtUtc: {
+      type: Date,
+      default: null,
+    },
+
+    expiresAt: {
+      type: Date,
+      default: null,
+    },
+
+    addressSnapshot: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+
+    itemSnapshot: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: [],
+    },
+
+    walletDebitState: {
+      type: String,
+      enum: ["none", "held", "consumed", "released"],
+      default: "none",
+    },
+
+    couponState: {
+      type: String,
+      enum: ["none", "reserved", "consumed", "released"],
+      default: "none",
+    },
+
+    refundedPaise: {
+      type: Number,
+      min: 0,
+      default: 0,
+    },
+
+    shortWeightAdjustedPaise: {
+      type: Number,
+      min: 0,
+      default: 0,
+    },
+
+    pendingWalletRefundPaise: {
+      type: Number,
+      min: 0,
+      default: 0,
+      validate: {
+        validator: (v) => v == null || Number.isInteger(v),
+        message: "pendingWalletRefundPaise must be an integer",
+      },
+    },
+
+    walletRefundedPaise: {
+      type: Number,
+      min: 0,
+      default: 0,
+      validate: {
+        validator: (v) => v == null || Number.isInteger(v),
+        message: "walletRefundedPaise must be an integer",
+      },
+    },
+
+    razorpayOrderCreatingAt: {
+      type: Date,
+      default: null,
+    },
   },
   {
     timestamps: true,
@@ -253,9 +391,9 @@ orderSchema.virtual("hasCoupon").get(function () {
 
 orderSchema.virtual("totalSavings").get(function () {
   let savings = this.couponDiscount || 0;
-  const DELIVERY_CHARGES = 30;
+  const deliveryFeeRupees = DELIVERY_CHARGES / 100;
   if (this.deliveryCharges === 0 && this.subtotalAfterDiscount > 250) {
-    savings += DELIVERY_CHARGES;
+    savings += deliveryFeeRupees;
   }
   return savings;
 });
@@ -353,8 +491,24 @@ orderSchema.index({ couponCode: 1 });
 orderSchema.index({ createdAt: -1 }); // default sort for order lists
 
 // orderId already has unique: true above — Mongoose creates the unique index automatically.
-// razorpayPaymentId: sparse unique index to prevent duplicate payment processing
-orderSchema.index({ razorpayPaymentId: 1 }, { unique: true, sparse: true });
+// Partial unique indexes avoid MongoDB indexing explicit null values (sparse:true still indexes null!).
+orderSchema.index(
+  { razorpayPaymentId: 1 },
+  { unique: true, partialFilterExpression: { razorpayPaymentId: { $type: "string" } } },
+);
+orderSchema.index(
+  { razorpayOrderId: 1 },
+  { unique: true, partialFilterExpression: { razorpayOrderId: { $type: "string" } } },
+);
+orderSchema.index(
+  { customerInfo: 1, clientIdempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { clientIdempotencyKey: { $type: "string" } } },
+);
+orderSchema.index(
+  { appliedPaymentId: 1 },
+  { unique: true, partialFilterExpression: { appliedPaymentId: { $type: "objectId" } } },
+);
+orderSchema.index({ canonicalStatus: 1, expiresAt: 1 });
 
 const Order = mongoose.model("Order", orderSchema);
 export default Order;

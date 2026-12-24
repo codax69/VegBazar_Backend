@@ -6,6 +6,7 @@ jest.unstable_mockModule("../src/Model/vegetable.model.js", () => {
     find: jest.fn(),
     findById: jest.fn(),
     findByIdAndUpdate: jest.fn(),
+    findOneAndUpdate: jest.fn(),
   };
   return { default: mockVegetable };
 });
@@ -143,7 +144,7 @@ describe("AI Tools Executors", () => {
       });
 
       Vegetable.findById.mockResolvedValue(mockVegetable);
-      Vegetable.findByIdAndUpdate.mockResolvedValue(true);
+      Vegetable.findOneAndUpdate.mockResolvedValue(mockVegetable);
 
       const mockOrderSave = jest.fn().mockResolvedValue(true);
       Order.mockImplementation(function (data) {
@@ -159,9 +160,12 @@ describe("AI Tools Executors", () => {
       expect(res.success).toBe(true);
       expect(res.order_confirmation.paymentMethod).toBe("COD");
       expect(res.order_confirmation.totalAmount).toBe(120);
-      expect(Vegetable.findByIdAndUpdate).toHaveBeenCalledWith("veg123", {
-        $inc: { stockKg: -2 },
-      });
+      expect(res.order_confirmation.orderId).toMatch(/^ORD\d{12}$/);
+      expect(Vegetable.findOneAndUpdate).toHaveBeenCalledWith(
+        { _id: "veg123", stockKg: { $gte: 2 } },
+        { $inc: { stockKg: -2 } },
+        { new: true },
+      );
       expect(mockCartInstance.clearCart).toHaveBeenCalled();
     });
   });

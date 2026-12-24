@@ -14,22 +14,22 @@ export const CASHBACK_CONFIG = {
   // Users will be randomly assigned a threshold between 2-4 orders
   minOrderCountRange: { min: 2, max: 4 },
 
-  // Tiered cashback percentages based on order amount
+  // Deterministic tiered cashback percentages based on order amount
   tiers: [
     {
       minAmount: 350,
       maxAmount: 500,
-      percentage: Number(Math.random() * (1.2 - 0.5) + 0.5).toFixed(2),
+      percentage: 0.8,
     },
     {
       minAmount: 501,
       maxAmount: 1000,
-      percentage: Number(Math.random() * (1.5 - 0.5) + 0.5).toFixed(2),
+      percentage: 1.0,
     },
     {
       minAmount: 1001,
       maxAmount: Infinity,
-      percentage: Number(Math.random() * (1.7 - 0.5) + 0.5).toFixed(2),
+      percentage: 1.2,
     },
   ],
 

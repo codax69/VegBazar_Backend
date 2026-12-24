@@ -45,7 +45,7 @@ export const paiseToRupee = (paise) => {
  */
 export const validateReferenceId = (referenceId, source) => {
   const patterns = {
-    order_payment: /^ORD_/,
+    order_payment: /^ORD[A-Z0-9_-]+/,
     refund: /^REF_/,
     promo: /^PROMO_/,
     reversal: /^REV_/,

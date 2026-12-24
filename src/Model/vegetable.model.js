@@ -116,6 +116,55 @@ const vegetableSchema = new mongoose.Schema(
       min: [0, "Stock pieces cannot be negative"],
       default: 0,
     },
+    // Phase 1B integer base-unit stock fields (available = onHand - reserved)
+    stockGramsOnHand: {
+      type: Number,
+      min: [0, "stockGramsOnHand cannot be negative"],
+      default: null,
+      validate: {
+        validator: (v) => v == null || Number.isInteger(v),
+        message: "stockGramsOnHand must be integer grams",
+      },
+    },
+    stockGramsReserved: {
+      type: Number,
+      min: [0, "stockGramsReserved cannot be negative"],
+      default: 0,
+      validate: Number.isInteger,
+    },
+    stockGramsAvailable: {
+      type: Number,
+      min: [0, "stockGramsAvailable cannot be negative"],
+      default: null,
+      validate: {
+        validator: (v) => v == null || Number.isInteger(v),
+        message: "stockGramsAvailable must be integer grams",
+      },
+    },
+    stockPiecesOnHand: {
+      type: Number,
+      min: [0, "stockPiecesOnHand cannot be negative"],
+      default: null,
+      validate: {
+        validator: (v) => v == null || Number.isInteger(v),
+        message: "stockPiecesOnHand must be integer pieces",
+      },
+    },
+    stockPiecesReserved: {
+      type: Number,
+      min: [0, "stockPiecesReserved cannot be negative"],
+      default: 0,
+      validate: Number.isInteger,
+    },
+    stockPiecesAvailable: {
+      type: Number,
+      min: [0, "stockPiecesAvailable cannot be negative"],
+      default: null,
+      validate: {
+        validator: (v) => v == null || Number.isInteger(v),
+        message: "stockPiecesAvailable must be integer pieces",
+      },
+    },
   },
   { timestamps: true }
 );

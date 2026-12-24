@@ -17,6 +17,7 @@ import {
 } from "../controller/order.controller.js";
 
 import { verifyJWT, isAdmin, optionalAuth } from "../middleware/auth.middleware.js";
+import { majorLimiter } from "../middleware/rateLimiter.middleware.js";
 import { ApiError } from "../utility/ApiError.utility.js";
 
 // Custom role-based authorization middleware
@@ -40,7 +41,7 @@ const authorizeRoles = (...allowedRoles) => {
 const router = Router();
 
 // ============= PUBLIC ROUTES =============
-// No authentication required
+// No authentication required; never rate-limit Razorpay webhook retries
 router.post("/razorpay-webhook", handleRazorpayWebhook);
 router.get("/get-key", getRazorpayKey);
 router.post("/calculate-price", calculatePrice);
@@ -48,8 +49,8 @@ router.post("/validate-coupon-basket", validateCouponForBasket);
 
 // ============= AUTHENTICATED USER ROUTES =============
 // Any logged-in user can access
-router.post("/create-order", verifyJWT, addOrder);
-router.post("/verify-payment", verifyJWT, verifyPayment);
+router.post("/create-order", verifyJWT, majorLimiter, addOrder);
+router.post("/verify-payment", verifyJWT, majorLimiter, verifyPayment);
 
 router.get(
   "/all",
@@ -65,7 +66,7 @@ router.get("/today/total", calculateTodayOrderTotal);
 router.get(
   "/date-range",
   verifyJWT,
-  // authorizeRoles("admin", "editor"),
+  authorizeRoles("admin", "editor"),
   getOrdersByDateTimeRange,
 );
 
@@ -102,9 +103,14 @@ router.patch(
 );
 
 // ============= ADMIN ONLY ROUTES =============
-// Only admin can update or delete orders
-router.patch("/:id", verifyJWT, isAdmin);
-
-router.delete("/:id", verifyJWT, isAdmin);
+// Direct arbitrary edit/delete of orders disabled; use status/refund endpoints
+const blockDirectOrderMutation = (_req, res) => {
+  res.status(405).json({
+    success: false,
+    message: "Direct order mutation is disabled. Use canonical status or refund endpoints.",
+  });
+};
+router.patch("/:id", verifyJWT, isAdmin, blockDirectOrderMutation);
+router.delete("/:id", verifyJWT, isAdmin, blockDirectOrderMutation);
 router.get("/:orderId", verifyJWT, getOrderById);
 export default router;

@@ -9,6 +9,7 @@ import { asyncHandler } from "../utility/AsyncHandler.utility.js";
 import { ApiError } from "../utility/ApiError.utility.js";
 import { incrementCouponUsage } from "./coupon.controller.js";
 import { processOrderInvoice, sendInvoiceEmail } from "./invoice.controller.js";
+import { enqueueOutboxJob } from "../services/outboxWorker.service.js";
 import Razorpay from "razorpay";
 import crypto from "crypto";
 import nodemailer from "nodemailer";
@@ -1370,21 +1371,8 @@ const validateCoupon = async (code, subtotal, userId = null) => {
 
   const upperCode = code.toUpperCase();
 
-  await couponTrie.ensureLoaded();
-  let coupon = couponTrie.search(upperCode);
-
-  if (!coupon) {
-    const key = `coupon:${upperCode}`;
-    coupon = await cacheGet(key);
-  }
-
-  if (!coupon) {
-    coupon = await Coupon.findOne({ code: upperCode, isActive: true }).lean();
-    if (coupon) {
-      await cacheSet(`coupon:${upperCode}`, coupon, CONFIG.cache.coupon);
-      couponTrie.reload(coupon);
-    }
-  }
+  // Query MongoDB directly inside critical validation to avoid stale in-memory Trie state
+  let coupon = await Coupon.findOne({ code: upperCode, isActive: true }).lean();
 
   if (!coupon) throw new Error("Invalid coupon");
   if (coupon.expiryDate && new Date(coupon.expiryDate) < new Date())
@@ -1799,10 +1787,30 @@ export const calculateTodayOrderTotal = asyncHandler(async (req, res) => {
   res.json(new ApiResponse(200, { count }, "Today's order count fetched"));
 });
 
+// Helper: bind customer identity to authenticated user unless caller is admin
+const STAFF_ORDER_ROLES = new Set(["admin", "editor", "packaging", "delivery_partner"]);
+
+const resolveAuthenticatedCustomerInfo = (req, customerInfo) => {
+  if (!req.user?.id) {
+    return { customerInfo };
+  }
+  if (req.user.role === "admin") {
+    return { customerInfo };
+  }
+  const claimedId =
+    typeof customerInfo === "string"
+      ? customerInfo
+      : customerInfo?._id?.toString?.() || customerInfo?.id?.toString?.() || null;
+  if (claimedId && claimedId !== req.user.id.toString()) {
+    throw new ApiError(403, "Cannot act on behalf of another customer");
+  }
+  return { customerInfo: req.user.id };
+};
+
 // GET /api/orders  (admin, paginated)
 export const getOrders = asyncHandler(async (req, res) => {
-  const page = Math.max(1, parseInt(req.query.page));
-  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit)));
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
   const skip = (page - 1) * limit;
 
   const filter = {};
@@ -1846,12 +1854,12 @@ export const getOrders = asyncHandler(async (req, res) => {
 // GET /api/orders/:orderId
 export const getOrderById = asyncHandler(async (req, res) => {
   const { orderId } = req.params;
-  if (!/^ORD\d{9,12}$/.test(orderId))
+  if (!/^ORD[A-Z0-9-]{6,32}$/.test(orderId))
     return res.status(400).json(new ApiResponse(400, null, "Invalid order ID"));
 
   const order = await Order.findOne({ orderId })
-    .populate("customerInfo")
-    .populate({ path: "deliveryAddress", populate: { path: "user" } })
+    .populate("customerInfo", "name username email phone")
+    .populate({ path: "deliveryAddressId", populate: { path: "user", select: "name username phone" } })
     .populate({
       path: "selectedBasket",
       populate: { path: "vegetables.vegetable", select: "name" },
@@ -1860,6 +1868,14 @@ export const getOrderById = asyncHandler(async (req, res) => {
     .lean();
 
   if (!order) return res.status(404).json(new ApiResponse(404, null, "Order not found"));
+
+  if (req.user?.id && !STAFF_ORDER_ROLES.has(req.user.role)) {
+    const ownerId = order.customerInfo?._id?.toString?.() || order.customerInfo?.toString?.();
+    if (!ownerId || ownerId !== req.user.id.toString()) {
+      return res.status(403).json(new ApiResponse(403, null, "Access denied"));
+    }
+  }
+
   res.json(new ApiResponse(200, order, "Order fetched"));
 });
 
@@ -1894,9 +1910,14 @@ export const addOrder = asyncHandler(async (req, res) => {
       ? "ONLINE"
       : paymentMethod;
 
+  const { customerInfo: resolvedCustomerInfo } = resolveAuthenticatedCustomerInfo(
+    req,
+    customerInfo,
+  );
+
   // ── Process customer + basket + vegetables in parallel ──────────────────
   const processed = await processOrderData(
-    customerInfo,
+    resolvedCustomerInfo,
     selectedBasket,
     selectedVegetables,
     orderType
@@ -2172,7 +2193,7 @@ export const addOrder = asyncHandler(async (req, res) => {
       amount: Math.round(finalPayableAmount * 100),
       currency: "INR",
       receipt: orderId,
-      payment_capture: 1,
+      // Capture mode is configured in Razorpay Dashboard (payment_capture is deprecated).
       // Store walletCreditUsed in Razorpay notes — verifyPayment reads from here
       // so we never trust the client-sent value
       notes: {
@@ -2265,14 +2286,31 @@ export const verifyPayment = asyncHandler(async (req, res) => {
   if (orderType === "basket" && !selectedBasket)
     return res.status(400).json(new ApiResponse(400, null, "Missing basket"));
 
-  // ── Signature verification ───────────────────────────────────────────────
-  const expectedSig = crypto
+  // ── Timing-safe signature verification ───────────────────────────────────
+  const expectedSigBuf = crypto
     .createHmac("sha256", process.env.RAZORPAY_SECRET)
     .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-    .digest("hex");
+    .digest();
 
-  if (expectedSig !== razorpay_signature)
+  if (
+    typeof razorpay_signature !== "string" ||
+    !/^[0-9a-fA-F]+$/.test(razorpay_signature) ||
+    razorpay_signature.length !== expectedSigBuf.length * 2
+  ) {
     return res.status(400).json(new ApiResponse(400, null, "Invalid signature"));
+  }
+  const receivedSigBuf = Buffer.from(razorpay_signature, "hex");
+  if (
+    receivedSigBuf.length !== expectedSigBuf.length ||
+    !crypto.timingSafeEqual(receivedSigBuf, expectedSigBuf)
+  ) {
+    return res.status(400).json(new ApiResponse(400, null, "Invalid signature"));
+  }
+
+  const { customerInfo: resolvedCustomerInfo } = resolveAuthenticatedCustomerInfo(
+    req,
+    customerInfo,
+  );
 
   // ── Duplicate check ──────────────────────────────────────────────────────
   const [paymentExists, orderIdExists, existingReservation] = await Promise.all([
@@ -2479,7 +2517,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
 
   try {
     const processed = await processOrderData(
-      customerInfo,
+      resolvedCustomerInfo,
       selectedBasket,
       selectedVegetables,
       orderType,
@@ -2669,34 +2707,80 @@ export const updateOrderStatus = asyncHandler(async (req, res) => {
     );
   }
 
-  const current = await Order.findById(_id, { orderStatus: 1, selectedVegetables: 1 }).lean();
-  if (!current)
-    return res.status(404).json(new ApiResponse(404, null, "Order not found"));
+  // Atomic conditional status transition prevents double-restock on concurrent cancel requests
+  let order;
+  if (sanitizedStatus === "cancelled") {
+    if (req.user?.role && !["admin", "editor"].includes(req.user.role)) {
+      return res.status(403).json(
+        new ApiResponse(403, null, "Only admin or editor roles may cancel orders"),
+      );
+    }
+    const existingForCancel = await Order.findById(_id, { orderStatus: 1, paymentMethod: 1, paymentStatus: 1, orderId: 1 }).lean();
+    if (!existingForCancel) {
+      return res.status(404).json(new ApiResponse(404, null, "Order not found"));
+    }
+    if (existingForCancel.paymentMethod === "ONLINE" && existingForCancel.paymentStatus === "completed") {
+      return res.status(409).json(
+        new ApiResponse(409, null, `Use POST /api/payments/orders/${existingForCancel.orderId}/cancel for paid ONLINE orders so refunds are queued atomically`),
+      );
+    }
 
-  if (sanitizedStatus === "cancelled" && current.orderStatus !== "cancelled") {
+    const cancelled = await Order.findOneAndUpdate(
+      { _id, orderStatus: { $nin: ["cancelled", "delivered"] } },
+      { $set: { orderStatus: "cancelled", canonicalStatus: "cancelled" } },
+      { new: false },
+    ).lean();
+    if (!cancelled) {
+      const existing = await Order.findById(_id, { orderStatus: 1 }).lean();
+      if (!existing) {
+        return res.status(404).json(new ApiResponse(404, null, "Order not found"));
+      }
+      return res
+        .status(409)
+        .json(new ApiResponse(409, null, `Cannot cancel order in status '${existing.orderStatus}'`));
+    }
     try {
-      await updateStock(current.selectedVegetables, "restore");
+      await updateStock(cancelled.selectedVegetables, "restore");
     } catch (err) {
-      console.error("Stock restore error");
+      console.error("Stock restore error:", err.message);
+    }
+    order = await populateOrder(_id);
+  } else {
+    const existing = await Order.findById(_id, { orderStatus: 1, paymentMethod: 1, paymentStatus: 1, cashbackEligible: 1, cashbackCredited: 1, cashbackAmount: 1, orderId: 1 }).lean();
+    if (!existing) {
+      return res.status(404).json(new ApiResponse(404, null, "Order not found"));
+    }
+    const updateFields = { orderStatus: sanitizedStatus };
+    // Only mark COD orders completed on delivery; ONLINE payments are completed solely by capture verification.
+    if (sanitizedStatus === "delivered" && existing.paymentMethod === "COD") {
+      updateFields.paymentStatus = "completed";
+    }
+    order = await Order.findByIdAndUpdate(_id, updateFields, {
+      new: true,
+      runValidators: true,
+    })
+      .populate("customerInfo", "name email mobile phone address city area state")
+      .populate({
+        path: "selectedBasket",
+        populate: { path: "vegetables.vegetable", select: "name" },
+      })
+      .populate("selectedVegetables.vegetable", "name")
+      .lean();
+
+    // Credit cashback ONLY upon delivery (D9) via durable outbox job
+    if (
+      sanitizedStatus === "delivered" &&
+      existing.cashbackEligible &&
+      !existing.cashbackCredited &&
+      existing.cashbackAmount > 0
+    ) {
+      await enqueueOutboxJob({
+        dedupeKey: `credit_cashback:${existing.orderId}`,
+        jobType: "credit_cashback",
+        payload: { orderId: existing._id.toString(), orderCode: existing.orderId },
+      }).catch(() => {});
     }
   }
-
-  const updateFields = { orderStatus: sanitizedStatus };
-  if (sanitizedStatus.toLowerCase() === "delivered") {
-    updateFields.paymentStatus = "completed";
-  }
-
-  const order = await Order.findByIdAndUpdate(_id, updateFields, {
-    new: true,
-    runValidators: true,
-  })
-    .populate("customerInfo", "name email mobile phone address city area state")
-    .populate({
-      path: "selectedBasket",
-      populate: { path: "vegetables.vegetable", select: "name" },
-    })
-    .populate("selectedVegetables.vegetable", "name")
-    .lean();
 
   if (order?.customerInfo?.email) {
     const statusNote = sanitizedStatus === "cancelled"
