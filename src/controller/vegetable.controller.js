@@ -522,7 +522,7 @@ export const updateVegetable = asyncHandler(async (req, res) => {
   const vegetable = await Vegetable.findByIdAndUpdate(
     id,
     { $set: updateData },
-    { new: true, runValidators: true }
+    { returnDocument: "after", runValidators: true }
   );
 
   if (!vegetable) {

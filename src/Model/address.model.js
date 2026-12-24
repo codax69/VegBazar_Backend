@@ -144,12 +144,11 @@ addressSchema.index({ city: 1, state: 1 }); // For location-based queries
 addressSchema.index({ createdAt: -1 }); // For recent addresses
 
 // Pre-save middleware to calculate delivery charges based on distance
-addressSchema.pre("save", function (next) {
+addressSchema.pre("save", function () {
   if (this.isModified("distance") || this.isNew) {
     this.calculateDeliveryCharges();
     this.lastDistanceUpdate = new Date();
   }
-  next();
 });
 
 // Instance method to calculate delivery charges

@@ -389,7 +389,7 @@ export const createCheckoutOrderV2 = async ({
       ],
     },
     { $set: { razorpayOrderCreatingAt: new Date() } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claimed) {
     const refreshed = await Order.findById(order._id);
@@ -431,7 +431,7 @@ export const createCheckoutOrderV2 = async ({
       const expired = await Order.findOneAndUpdate(
         { _id: order._id, canonicalStatus: "pending_payment", razorpayOrderId: null },
         { $set: { canonicalStatus: "expired", orderStatus: "cancelled", razorpayOrderCreatingAt: null } },
-        { new: true, session: cleanupSession },
+        { returnDocument: "after", session: cleanupSession },
       );
       if (expired) {
         await releaseReservationForOrder({ order: expired, reason: "razorpay_order_create_failed", session: cleanupSession });

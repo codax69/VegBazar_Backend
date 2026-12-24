@@ -68,7 +68,7 @@ export const reserveStockForOrder = async ({ orderId, orderCode, items, expiresA
     const updated = await Vegetable.findOneAndUpdate(
       { _id: item.vegetableId, [f.available]: { $gte: item.baseQty } },
       { $inc: { [f.available]: -item.baseQty, [f.reserved]: item.baseQty } },
-      { new: true, session },
+      { returnDocument: "after", session },
     );
 
     if (!updated) {
@@ -130,7 +130,7 @@ export const consumeReservationForOrder = async ({ order, session, actor = "syst
   const reservation = await InventoryReservation.findOneAndUpdate(
     { orderId: order._id, status: "held" },
     { $set: { status: "consumed", consumedAt: new Date() } },
-    { new: true, session },
+    { returnDocument: "after", session },
   );
   if (!reservation) {
     return { consumed: false };
@@ -141,7 +141,7 @@ export const consumeReservationForOrder = async ({ order, session, actor = "syst
     const updated = await Vegetable.findOneAndUpdate(
       { _id: item.vegetableId, [f.reserved]: { $gte: item.baseQty }, [f.onHand]: { $gte: item.baseQty } },
       { $inc: { [f.reserved]: -item.baseQty, [f.onHand]: -item.baseQty } },
-      { new: true, session },
+      { returnDocument: "after", session },
     );
     if (!updated) {
       throw new Error(`Stock invariant broken consuming ${item.vegetableId} for ${order.orderId}`);
@@ -177,7 +177,7 @@ export const releaseReservationForOrder = async ({ order, reason = "expired", ac
   const reservation = await InventoryReservation.findOneAndUpdate(
     { orderId: order._id, status: "held" },
     { $set: { status: "released", releasedAt: new Date(), releaseReason: reason } },
-    { new: true, session },
+    { returnDocument: "after", session },
   );
   if (!reservation) {
     return { released: false };
@@ -188,7 +188,7 @@ export const releaseReservationForOrder = async ({ order, reason = "expired", ac
     const updated = await Vegetable.findOneAndUpdate(
       { _id: item.vegetableId, [f.reserved]: { $gte: item.baseQty } },
       { $inc: { [f.reserved]: -item.baseQty, [f.available]: item.baseQty } },
-      { new: true, session },
+      { returnDocument: "after", session },
     );
     if (!updated) {
       throw new Error(`Stock invariant broken releasing ${item.vegetableId} for ${order.orderId}`);
@@ -282,7 +282,7 @@ export const tryReReserveForOrder = async ({ order, session, actor = "system" })
     const updated = await Vegetable.findOneAndUpdate(
       { _id: item.vegetableId, [f.available]: { $gte: item.baseQty } },
       { $inc: { [f.available]: -item.baseQty, [f.reserved]: item.baseQty } },
-      { new: true, session },
+      { returnDocument: "after", session },
     );
     if (!updated) {
       // Roll back every earlier item in this loop so no reserved stock leaks when caller commits refund
@@ -329,7 +329,7 @@ export const tryReReserveForOrder = async ({ order, session, actor = "system" })
   const flipped = await InventoryReservation.findOneAndUpdate(
     { _id: reservation._id, status: "released" },
     { $set: { status: "held", releasedAt: null, releaseReason: null } },
-    { new: true, session },
+    { returnDocument: "after", session },
   );
   if (!flipped) return { reserved: false };
 
@@ -371,7 +371,7 @@ export const adminAdjustStock = async ({ vegetableId, unitType, newOnHand, actor
   const updated = await Vegetable.findOneAndUpdate(
     { _id: vegetableId, [f.reserved]: reserved },
     { $set: { [f.onHand]: newOnHand, [f.available]: newAvailable, outOfStock, [f.legacy]: legacyVal } },
-    { new: true, ...(session ? { session } : {}) },
+    { returnDocument: "after", ...(session ? { session } : {}) },
   );
   if (!updated) {
     const err = new Error("Concurrent stock change detected; retry");
@@ -417,7 +417,7 @@ export const expireStaleReservations = async ({ mongoose, now = new Date(), limi
       const order = await Order.findOneAndUpdate(
         { _id: resv.orderId, canonicalStatus: "pending_payment", appliedPaymentId: null },
         { $set: { canonicalStatus: "expired", orderStatus: "cancelled" } },
-        { new: true, session },
+        { returnDocument: "after", session },
       );
       if (!order) {
         await session.abortTransaction();

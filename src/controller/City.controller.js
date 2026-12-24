@@ -57,7 +57,7 @@ export const updateCity = async (req, res) => {
     const updatedCity = await City.findByIdAndUpdate(
       id,
       { name, areas },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!updatedCity) {

@@ -38,7 +38,7 @@ const createAutoRefundRecord = async (
       },
     },
     { $inc: { pendingRefundPaise: amountPaise } },
-    { new: true, session },
+    { returnDocument: "after", session },
   );
 
   if (!reserved) {
@@ -400,7 +400,7 @@ export const applyPayment = async ({
             appliedPaymentId: payment._id,
           },
         },
-        { new: true, session },
+        { returnDocument: "after", session },
       );
       if (!updatedReviewOrder) {
         throw new Error(`Concurrent order update blocked needs_review transition for ${order.orderId}`);
@@ -512,7 +512,7 @@ export const applyPayment = async ({
           expiresAt: null,
         },
       },
-      { new: true, session },
+      { returnDocument: "after", session },
     );
 
     if (!confirmedOrder) {

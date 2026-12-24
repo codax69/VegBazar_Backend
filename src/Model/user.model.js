@@ -205,21 +205,19 @@ userSchema.virtual("addressDetails", {
 });
 
 // Hash password before saving
-userSchema.pre("save", async function (next) {
-  if (!this.isModified("password")) return next();
+userSchema.pre("save", async function () {
+  if (!this.isModified("password")) return;
 
   if (this.password) {
     this.password = await bcrypt.hash(this.password, 12);
   }
-  next();
 });
 
 // Auto-approve regular users
-userSchema.pre("save", function (next) {
+userSchema.pre("save", function () {
   if (this.isNew && this.role === "user") {
     this.isApproved = true;
   }
-  next();
 });
 
 // Compare password method

@@ -154,7 +154,7 @@ describe("Payment reliability v2 scenarios", () => {
       expect(mockWebhookFindOneAndUpdate).toHaveBeenCalledWith(
         { _id: "w1", status: "processing", leaseToken: "stale-token" },
         expect.anything(),
-        { new: true },
+        { returnDocument: "after" },
       );
     });
 

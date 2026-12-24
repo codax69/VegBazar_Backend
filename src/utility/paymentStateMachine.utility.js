@@ -143,7 +143,7 @@ export const transitionEntity = async ({
   const previous = await model.findOneAndUpdate(
     { ...filter, [stateField]: { $in: fromList } },
     update,
-    { new: false, ...(session ? { session } : {}) },
+    { returnDocument: "before", ...(session ? { session } : {}) },
   );
 
   if (!previous) {

@@ -164,7 +164,7 @@ describe("AI Tools Executors", () => {
       expect(Vegetable.findOneAndUpdate).toHaveBeenCalledWith(
         { _id: "veg123", stockKg: { $gte: 2 } },
         { $inc: { stockKg: -2 } },
-        { new: true },
+        { returnDocument: "after" },
       );
       expect(mockCartInstance.clearCart).toHaveBeenCalled();
     });

@@ -75,7 +75,7 @@ export const claimNextWebhookEvent = async ({
       },
       $inc: { attempts: 1 },
     },
-    { sort: { nextAttemptAt: 1, createdAt: 1 }, new: true },
+    { sort: { nextAttemptAt: 1, createdAt: 1 }, returnDocument: "after" },
   );
 
   return event;
@@ -97,7 +97,7 @@ export const completeWebhookEvent = async ({ eventId, leaseToken }) => {
         lastError: null,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 };
 
@@ -128,7 +128,7 @@ export const failWebhookEvent = async ({ event, leaseToken, error }) => {
   const updated = await WebhookEvent.findOneAndUpdate(
     { _id: event._id, status: "processing", leaseToken },
     { $set: update },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (exhausted && updated) {
@@ -157,7 +157,7 @@ export const replayDeadLetterWebhook = async (id) => {
         leaseExpiresAt: null,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 };
 

@@ -308,7 +308,7 @@ export const updateCoupon = asyncHandler(async (req, res) => {
   }
 
   const coupon = await Coupon.findByIdAndUpdate(id, updateData, {
-    new: true,
+    returnDocument: "after",
     runValidators: true,
   });
 
@@ -399,7 +399,7 @@ export const incrementCouponUsage = async (couponId, customerId, session = null)
   const updated = await Coupon.findOneAndUpdate(
     filter,
     updateData,
-    session ? { new: true, session } : { new: true },
+    session ? { returnDocument: "after", session } : { returnDocument: "after" },
   );
 
   if (!updated) {

@@ -1,4 +1,5 @@
 import { ApiError } from "../utility/ApiError.utility.js";
+import { ApiResponse } from "../utility/ApiResponse.utility.js";
 import { asyncHandler } from "../utility/AsyncHandler.utility.js";
 import { getGroqClient, GROQ_MODEL } from "../utility/groq.client.js";
 import { aiToolSchemas, runTool } from "../utility/ai.tools.js";
@@ -36,7 +37,24 @@ const chatWithAI = asyncHandler(async (req, res) => {
     ...recentMessages,
   ];
 
-  const groq = getGroqClient();
+  let groq;
+  try {
+    groq = getGroqClient();
+  } catch (err) {
+    throw new ApiError(503, err?.message || "AI assistant is not configured.");
+  }
+
+  const mapGroqError = (err) => {
+    const status = err?.status || err?.statusCode;
+    if (status === 401 || err?.error?.error?.code === "invalid_api_key") {
+      return new ApiError(503, "AI assistant is temporarily unavailable (invalid or missing API key).");
+    }
+    if (status === 429) {
+      return new ApiError(429, "AI assistant rate limit reached. Please try again shortly.");
+    }
+    return new ApiError(status && status >= 400 && status < 600 ? status : 502, err?.message || "AI service error.");
+  };
+
   const actions = [];
   let rounds = 0;
   let finalReply = "";
@@ -57,14 +75,18 @@ const chatWithAI = asyncHandler(async (req, res) => {
     } catch (err) {
       if (err?.status === 400 || err?.message?.includes("tool")) {
         console.warn("Groq tool call error, retrying without tools:", err.message);
-        completion = await groq.chat.completions.create({
-          model: GROQ_MODEL,
-          messages: conversation,
-          temperature: 0.2,
-          max_tokens: 300,
-        });
+        try {
+          completion = await groq.chat.completions.create({
+            model: GROQ_MODEL,
+            messages: conversation,
+            temperature: 0.2,
+            max_tokens: 300,
+          });
+        } catch (retryErr) {
+          throw mapGroqError(retryErr);
+        }
       } else {
-        throw err;
+        throw mapGroqError(err);
       }
     }
 
@@ -123,11 +145,10 @@ const chatWithAI = asyncHandler(async (req, res) => {
     }
   }
 
-  return res.status(200).json({
-    success: true,
-    reply: finalReply || "How can I help you with VegBazar today?",
-    actions,
-  });
+  const reply = finalReply || "How can I help you with VegBazar today?";
+  return res.status(200).json(
+    new ApiResponse(200, { reply, actions }, "AI response generated"),
+  );
 });
 
 export { chatWithAI };

@@ -72,7 +72,7 @@ export const getWallet = asyncHandler(async (req, res) => {
     wallet = await Wallet.findOneAndUpdate(
       { userId },
       { $setOnInsert: { userId } },
-      { new: true, upsert: true, setDefaultsOnInsert: true },
+      { returnDocument: "after", upsert: true, setDefaultsOnInsert: true },
     );
   } catch (err) {
     if (err?.code !== 11000) {
@@ -240,7 +240,7 @@ export const debitWallet = asyncHandler(async (req, res) => {
       const lockedWallet = await Wallet.findOneAndUpdate(
         { _id: wallet._id, status: "active" },
         { $inc: { balanceVersion: 1 } },
-        { new: true, session },
+        { returnDocument: "after", session },
       );
       if (!lockedWallet) {
         throw new ApiError(400, "Wallet is not active");

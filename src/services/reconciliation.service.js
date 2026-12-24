@@ -22,7 +22,7 @@ const upsertIssue = async ({ fingerprint, type, severity = "high", orderCode = n
         detectedAt: new Date(),
       },
     },
-    { upsert: true, new: true },
+    { upsert: true, returnDocument: "after" },
   );
   return doc;
 };

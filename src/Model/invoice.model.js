@@ -114,63 +114,57 @@ invoiceSchema.virtual("totalSavings").get(function () {
 });
 
 // ===== PRE-SAVE MIDDLEWARE - IMPROVED WITH RETRY LOGIC =====
-invoiceSchema.pre("save", async function (next) {
+invoiceSchema.pre("save", async function () {
   if (this.isNew && !this.invoiceNumber) {
-    try {
-      // Generate invoice number: YYYYMMDD + sequential number
-      const today = new Date();
-      const dateStr = today.toISOString().slice(0, 10).replace(/-/g, ""); // YYYYMMDD
+    // Generate invoice number: YYYYMMDD + sequential number
+    const today = new Date();
+    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, ""); // YYYYMMDD
 
-      // Find the last invoice number for today with better query
-      const lastInvoice = await this.constructor
-        .findOne({
-          invoiceNumber: new RegExp(`^${dateStr}`),
-        })
-        .sort({ invoiceNumber: -1 })
-        .select("invoiceNumber")
-        .lean();
+    // Find the last invoice number for today with better query
+    const lastInvoice = await this.constructor
+      .findOne({
+        invoiceNumber: new RegExp(`^${dateStr}`),
+      })
+      .sort({ invoiceNumber: -1 })
+      .select("invoiceNumber")
+      .lean();
 
-      let sequence = 1;
-      if (lastInvoice && lastInvoice.invoiceNumber) {
-        const lastSequence = parseInt(lastInvoice.invoiceNumber.slice(-4));
-        if (!isNaN(lastSequence)) {
-          sequence = lastSequence + 1;
-        }
+    let sequence = 1;
+    if (lastInvoice && lastInvoice.invoiceNumber) {
+      const lastSequence = parseInt(lastInvoice.invoiceNumber.slice(-4));
+      if (!isNaN(lastSequence)) {
+        sequence = lastSequence + 1;
+      }
+    }
+
+    // Generate with retry logic for race conditions
+    let attempts = 0;
+    const maxAttempts = 5;
+
+    while (attempts < maxAttempts) {
+      const candidateNumber = `${dateStr}${sequence.toString().padStart(4, "0")}`;
+
+      // Check if this number already exists
+      const exists = await this.constructor.exists({
+        invoiceNumber: candidateNumber,
+      });
+
+      if (!exists) {
+        this.invoiceNumber = candidateNumber;
+        break;
       }
 
-      // Generate with retry logic for race conditions
-      let attempts = 0;
-      const maxAttempts = 5;
+      // If exists, increment and try again
+      sequence++;
+      attempts++;
+    }
 
-      while (attempts < maxAttempts) {
-        const candidateNumber = `${dateStr}${sequence.toString().padStart(4, "0")}`;
-
-        // Check if this number already exists
-        const exists = await this.constructor.exists({
-          invoiceNumber: candidateNumber,
-        });
-
-        if (!exists) {
-          this.invoiceNumber = candidateNumber;
-          break;
-        }
-
-        // If exists, increment and try again
-        sequence++;
-        attempts++;
-      }
-
-      if (!this.invoiceNumber) {
-        throw new Error(
-          "Failed to generate unique invoice number after multiple attempts",
-        );
-      }
-    } catch (error) {
-      console.error("Invoice number generation error:", error);
-      return next(error);
+    if (!this.invoiceNumber) {
+      throw new Error(
+        "Failed to generate unique invoice number after multiple attempts",
+      );
     }
   }
-  next();
 });
 
 // ===== METHODS =====

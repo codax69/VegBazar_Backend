@@ -170,32 +170,31 @@ const vegetableSchema = new mongoose.Schema(
 );
 
 // Custom validation: ensure at least one pricing method has valid data
-vegetableSchema.pre("validate", function (next) {
+vegetableSchema.pre("validate", function () {
   if (this.setPricing?.enabled) {
     // Set pricing mode - require at least one set with valid data
     if (!this.setPricing.sets || this.setPricing.sets.length === 0) {
-      return next(new Error("At least one set is required when set pricing is enabled"));
+      throw new Error("At least one set is required when set pricing is enabled");
     }
     // Validate each set has required fields
     for (const set of this.setPricing.sets) {
       if (!set.quantity || !set.price || set.quantity <= 0 || set.price <= 0) {
-        return next(new Error("Each set must have valid quantity and price"));
+        throw new Error("Each set must have valid quantity and price");
       }
     }
   } else {
     // Weight pricing mode - require valid prices
     if (!this.prices?.weight1kg || this.prices.weight1kg <= 0) {
-      return next(new Error("Valid 1kg price is required for weight-based pricing"));
+      throw new Error("Valid 1kg price is required for weight-based pricing");
     }
     if (!this.marketPrices?.weight1kg || this.marketPrices.weight1kg <= 0) {
-      return next(new Error("Valid 1kg market price is required for weight-based pricing"));
+      throw new Error("Valid 1kg market price is required for weight-based pricing");
     }
   }
-  next();
 });
 
 // Middleware to automatically set outOfStock based on stockKg or stockPieces
-vegetableSchema.pre("save", function (next) {
+vegetableSchema.pre("save", function () {
   if (this.setPricing?.enabled) {
     // For set-based pricing, check stockPieces
     this.outOfStock = this.stockPieces === 0;
@@ -203,15 +202,14 @@ vegetableSchema.pre("save", function (next) {
     // For weight-based pricing, check stockKg
     this.outOfStock = this.stockKg < 0.25;
   }
-  next();
 });
 
 // Handle findOneAndUpdate operations
-vegetableSchema.pre("findOneAndUpdate", async function (next) {
+vegetableSchema.pre("findOneAndUpdate", async function () {
   const update = this.getUpdate();
   
   if (!update.$set) {
-    return next();
+    return;
   }
 
   // Determine pricing mode after update
@@ -235,8 +233,6 @@ vegetableSchema.pre("findOneAndUpdate", async function (next) {
       update.$set.outOfStock = update.$set.stockKg < 0.25;
     }
   }
-
-  next();
 });
 
 // Virtual for default price (1kg weight-based)

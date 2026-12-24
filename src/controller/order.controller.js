@@ -338,7 +338,7 @@ const consumeOrderIdReservation = async (orderId, session = null) => {
   const consumed = await OrderIdReservation.findOneAndUpdate(
     { _id: orderId, status: "reserved" },
     { $set: { status: "consumed", expiresAt: null } },
-    session ? { new: true, session } : { new: true },
+    session ? { returnDocument: "after", session } : { returnDocument: "after" },
   );
   if (consumed) return consumed;
 
@@ -412,7 +412,7 @@ const preservePendingVerification = async ({
           expiresAt: null,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (updated) return;
 
@@ -451,7 +451,7 @@ const recordPaymentReconciliation = async (
         ...extraFilter,
       },
       { $set: { ...fields, expiresAt: null } },
-      { upsert: true, new: true },
+      { upsert: true, returnDocument: "after" },
     );
   } catch (dbErr) {
     if (dbErr?.code === 11000) {
@@ -492,7 +492,7 @@ const acquireAutomaticRefundClaim = async ({
           expiresAt: null,
         },
       },
-      { upsert: true, new: true },
+      { upsert: true, returnDocument: "after" },
     );
     if (reservation?.refundClaimToken === claimToken) {
       return { claimed: true, claimToken, reservation };
@@ -548,7 +548,7 @@ const submitClaimedRefund = async ({
             refundClaimedAt: null,
           },
         },
-        { new: true },
+        { returnDocument: "after" },
       );
     } catch (recordErr) {
       console.error("[verifyPayment] Could not update failed refund state:", {
@@ -587,7 +587,7 @@ const submitClaimedRefund = async ({
           expiresAt: null,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (
       updatedReservation?.status === "consumed" ||
@@ -706,7 +706,7 @@ const recoverPaymentRefund = async ({
         expiresAt: null,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claim) return { reconciliationRequired: true };
 
@@ -993,7 +993,7 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
         : { $nin: ["failed", "processed"] },
     },
     { $set: update },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (refundFailed && updatedReservation) {
@@ -1015,7 +1015,7 @@ const generateUniqueOrderId = async (retries = CONFIG.orderIdRetries) => {
       const doc = await Counter.findByIdAndUpdate(
         `orderId:${dateStr}`,
         { $inc: { seq: 1 } },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: "after" }
       );
       const counterOrderId = `${cacheKey}${String(doc.seq).padStart(3, "0")}`;
       if (!(await Order.exists({ orderId: counterOrderId })) && (await reserveOrderId(counterOrderId))) {
@@ -1120,7 +1120,7 @@ const updateStock = async (items, operation = "deduct", session = null) => {
             $inc: { stockPieces: delta },
             $set: { outOfStock: veg.stockPieces + delta <= 0 },
           },
-          session ? { new: true, session } : { new: true }
+          session ? { returnDocument: "after", session } : { returnDocument: "after" }
         );
         if (!updated) throw new Error(`Insufficient stock for ${veg.name}`);
       } else {
@@ -1150,7 +1150,7 @@ const updateStock = async (items, operation = "deduct", session = null) => {
             $inc: { stockKg: delta },
             $set: { outOfStock: veg.stockKg + delta < 0.25 },
           },
-          session ? { new: true, session } : { new: true }
+          session ? { returnDocument: "after", session } : { returnDocument: "after" }
         );
         if (!updated) throw new Error(`Insufficient stock for ${veg.name}`);
       } else {
@@ -1635,7 +1635,7 @@ async function creditCashbackToWallet(order) {
         cashbackAmount: { $gt: 0 },
       },
       { $set: { cashbackCredited: true, cashbackCreditedAt: new Date() } },
-      { new: false }
+      { returnDocument: "before" }
     );
 
     if (!claimed)
@@ -2216,7 +2216,7 @@ export const addOrder = asyncHandler(async (req, res) => {
           quotedCurrency: razorpayOrder.currency || "INR",
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
   } catch (err) {
     console.warn("[addOrder] Could not persist quote on reservation:", err.message);
@@ -2728,7 +2728,7 @@ export const updateOrderStatus = asyncHandler(async (req, res) => {
     const cancelled = await Order.findOneAndUpdate(
       { _id, orderStatus: { $nin: ["cancelled", "delivered"] } },
       { $set: { orderStatus: "cancelled", canonicalStatus: "cancelled" } },
-      { new: false },
+      { returnDocument: "before" },
     ).lean();
     if (!cancelled) {
       const existing = await Order.findById(_id, { orderStatus: 1 }).lean();
@@ -2756,7 +2756,7 @@ export const updateOrderStatus = asyncHandler(async (req, res) => {
       updateFields.paymentStatus = "completed";
     }
     order = await Order.findByIdAndUpdate(_id, updateFields, {
-      new: true,
+      returnDocument: "after",
       runValidators: true,
     })
       .populate("customerInfo", "name email mobile phone address city area state")

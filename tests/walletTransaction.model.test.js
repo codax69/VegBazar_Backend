@@ -55,7 +55,7 @@ describe("walletTransaction.model - wallet serialization with and without sessio
     expect(mockWalletFindOneAndUpdate).toHaveBeenCalledWith(
       { _id: walletId },
       { $inc: { balanceVersion: 1 } },
-      { new: true, session: ownedSession },
+      { returnDocument: "after", session: ownedSession },
     );
     expect(getBalanceSpy).toHaveBeenCalledWith(walletId, ownedSession);
     expect(createSpy).toHaveBeenCalledWith(
@@ -97,7 +97,7 @@ describe("walletTransaction.model - wallet serialization with and without sessio
     expect(mockWalletFindOneAndUpdate).toHaveBeenCalledWith(
       { _id: walletId, status: "active" },
       { $inc: { balanceVersion: 1 } },
-      { new: true, session: ownedSession },
+      { returnDocument: "after", session: ownedSession },
     );
     expect(ownedSession.endSession).toHaveBeenCalledTimes(1);
   });
@@ -147,12 +147,12 @@ describe("walletTransaction.model - wallet serialization with and without sessio
     expect(mockWalletFindOneAndUpdate).toHaveBeenCalledWith(
       { _id: walletId },
       { $inc: { balanceVersion: 1 } },
-      { new: true, session: ownedSession },
+      { returnDocument: "after", session: ownedSession },
     );
     expect(findUpdateSpy).toHaveBeenCalledWith(
       { _id: txn._id, type: "debit", status: { $ne: "reversed" } },
       { $set: { status: "reversed" } },
-      { new: true, session: ownedSession },
+      { returnDocument: "after", session: ownedSession },
     );
     expect(txn.status).toBe("reversed");
     expect(res).toBe(reversalDoc);

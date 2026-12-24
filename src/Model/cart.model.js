@@ -138,7 +138,7 @@ cartSchema.index({ total: -1 });
 cartSchema.index({ "items.product": 1 });
 
 // Pre-save middleware to calculate totals
-cartSchema.pre("save", function (next) {
+cartSchema.pre("save", function () {
   this.calculateTotals();
   this.itemCount = this.items.length;
   this.lastActivity = new Date();
@@ -147,8 +147,6 @@ cartSchema.pre("save", function (next) {
     this.totalValue = this.items.reduce((sum, item) => sum + item.totalPrice, 0);
     this.averageItemPrice = this.totalValue / this.items.length;
   }
-
-  next();
 });
 
 // Instance methods

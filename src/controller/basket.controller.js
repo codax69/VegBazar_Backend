@@ -223,7 +223,7 @@ export const updateBasket = asyncHandler(async (req, res) => {
   const updatedBasket = await Basket.findByIdAndUpdate(
     id,
     { $set: updateData },
-    { new: true, runValidators: true },
+    { returnDocument: "after", runValidators: true },
   ).populate("vegetables.vegetable");
 
   res.json(new ApiResponse(200, updatedBasket, "Basket updated successfully"));
@@ -254,7 +254,7 @@ export const incrementBasketClick = asyncHandler(async (req, res) => {
   const basket = await Basket.findByIdAndUpdate(
     id,
     { $inc: { clickCount: 1 } },
-    { new: true, select: "title clickCount" }, // Return only necessary fields
+    { returnDocument: "after", select: "title clickCount" }, // Return only necessary fields
   ).lean();
 
   if (!basket) {

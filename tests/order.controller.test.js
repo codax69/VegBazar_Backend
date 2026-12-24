@@ -586,7 +586,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
           expiresAt: null,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
     expect(mockReservationFindOneAndUpdate).not.toHaveBeenCalledWith(
       expect.anything(),
@@ -680,7 +680,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
     expect(mockReservationFindOneAndUpdate).toHaveBeenCalledWith(
       { _id: boundOrderId, status: "reserved" },
       { $set: { status: "consumed", expiresAt: null } },
-      { new: true, session: sessions[0] },
+      { returnDocument: "after", session: sessions[0] },
     );
     expect(sessions[0].commitTransaction).toHaveBeenCalledTimes(1);
     expect(res.json).toHaveBeenCalledWith(
@@ -1034,7 +1034,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
           refundClaimedAt: expect.any(Date),
         },
       },
-      { upsert: true, new: true },
+      { upsert: true, returnDocument: "after" },
     );
     expect(mockReservationFindOneAndUpdate).toHaveBeenNthCalledWith(
       3,
@@ -1058,7 +1058,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
           refundClaimedAt: null,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
     expect(
       mockReservationFindOneAndUpdate.mock.invocationCallOrder[1],
@@ -1156,7 +1156,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
           refundClaimedAt: expect.any(Date),
         },
       },
-      { upsert: true, new: true },
+      { upsert: true, returnDocument: "after" },
     );
     expect(mockReservationFindOneAndUpdate).toHaveBeenNthCalledWith(
       3,
@@ -1173,7 +1173,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
           refundClaimedAt: null,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
     expect(res.status).toHaveBeenCalledWith(400);
     expect(res.json).toHaveBeenCalledWith(
@@ -1302,7 +1302,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
           refundClaimedAt: null,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
     expect(mockRazorpayPaymentsRefund).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(200);
@@ -1355,7 +1355,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
           refundClaimedAt: null,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
     expect(res.status).toHaveBeenCalledTimes(2);
   });
@@ -1947,7 +1947,7 @@ describe("order.controller - transaction retry, reservations, wallet & coupon sa
         refundStatus: { $nin: ["failed", "processed"] },
       },
       expect.anything(),
-      { new: true },
+      { returnDocument: "after" },
     );
     expect(res.status).toHaveBeenCalledWith(200);
   });

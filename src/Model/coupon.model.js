@@ -121,11 +121,10 @@ couponSchema.methods.calculateDiscount = function (subtotal) {
 };
 
 // Pre-save validation
-couponSchema.pre("save", function (next) {
+couponSchema.pre("save", function () {
   if (this.discountType === "percentage" && this.discountValue > 100) {
-    return next(new Error("Percentage discount cannot exceed 100%"));
+    throw new Error("Percentage discount cannot exceed 100%");
   }
-  next();
 });
 
 // Ensure virtuals are included when converting to JSON

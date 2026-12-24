@@ -98,7 +98,7 @@ export const createRefundRecordsInSession = async ({
         },
       },
       { $inc: { pendingRefundPaise: split.razorpayPaise } },
-      { new: true, session },
+      { returnDocument: "after", session },
     );
     if (!reserved) {
       const err = new Error("Refund exceeds captured balance or dispute hold engaged");
@@ -162,7 +162,7 @@ export const createRefundRecordsInSession = async ({
         },
       },
       { $inc: { pendingWalletRefundPaise: split.walletPaise } },
-      { new: true, session },
+      { returnDocument: "after", session },
     );
     if (!reservedOrder) {
       const err = new Error("Requested wallet refund exceeds remaining wallet credit");
@@ -406,7 +406,7 @@ export const markRefundProcessed = async ({ refund, razorpayRefundId, source = "
     const locked = await Refund.findOneAndUpdate(
       { _id: refund._id, status: { $ne: "processed" } },
       { $set: { status: "processed", razorpayRefundId: razorpayRefundId || refund.razorpayRefundId, processedAt: new Date(), errorDescription: null } },
-      { new: false, session },
+      { returnDocument: "before", session },
     );
     if (!locked) {
       await session.commitTransaction();
@@ -440,7 +440,7 @@ export const markRefundFailed = async ({ refund, errorDescription, source = "web
     const locked = await Refund.findOneAndUpdate(
       { _id: refund._id, status: { $nin: ["processed", "manual_review"] } },
       { $set: { status: "manual_review", failedAt: new Date(), errorDescription } },
-      { new: false, session },
+      { returnDocument: "before", session },
     );
     if (!locked) {
       await session.commitTransaction();

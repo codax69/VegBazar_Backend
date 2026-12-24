@@ -219,7 +219,7 @@ export const adminLogin = asyncHandler(async (req, res) => {
       },
       $inc: { logCount: 1 },
     },
-    { new: true, select: "-password -refreshToken" },
+    { returnDocument: "after", select: "-password -refreshToken" },
   );
 
   res
@@ -378,7 +378,7 @@ export const googleAuth = asyncHandler(async (req, res) => {
       },
       $inc: { logCount: 1 },
     },
-    { new: true, select: "-password -refreshToken" },
+    { returnDocument: "after", select: "-password -refreshToken" },
   );
 
   res
@@ -761,7 +761,7 @@ export const updateProfile = asyncHandler(async (req, res) => {
   const user = await User.findByIdAndUpdate(
     userId,
     { $set: updateData },
-    { new: true, runValidators: true, select: "-password -refreshToken" },
+    { returnDocument: "after", runValidators: true, select: "-password -refreshToken" },
   );
 
   if (!user) {
@@ -828,7 +828,7 @@ export const updateUserDetails = asyncHandler(async (req, res) => {
   const user = await User.findByIdAndUpdate(
     userId,
     { $set: updateData },
-    { new: true, runValidators: true, select: "-password -refreshToken" },
+    { returnDocument: "after", runValidators: true, select: "-password -refreshToken" },
   );
 
   if (!user) {
@@ -946,7 +946,7 @@ export const updateUserStatus = asyncHandler(async (req, res) => {
   const user = await User.findByIdAndUpdate(
     userId,
     { $set: { isActive } },
-    { new: true, select: "-password -refreshToken" },
+    { returnDocument: "after", select: "-password -refreshToken" },
   );
 
   if (!user) {

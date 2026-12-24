@@ -60,11 +60,10 @@ WalletSchema.statics.createWallet = async function (userId) {
 };
 
 // Pre-save hook
-WalletSchema.pre("save", function (next) {
+WalletSchema.pre("save", function () {
   if (this.isModified("status") && this.status === "blocked") {
     // console.log(`Wallet ${this._id} blocked at ${new Date()}`);
   }
-  next();
 });
 
 export default mongoose.model("Wallet", WalletSchema);

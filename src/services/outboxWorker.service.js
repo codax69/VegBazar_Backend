@@ -56,7 +56,7 @@ export const claimNextOutboxJob = async ({
       },
       $inc: { attempts: 1 },
     },
-    { sort: { nextAttemptAt: 1, createdAt: 1 }, new: true },
+    { sort: { nextAttemptAt: 1, createdAt: 1 }, returnDocument: "after" },
   );
 };
 
@@ -73,7 +73,7 @@ export const completeOutboxJob = async ({ jobId, leaseToken }) => {
         lastError: null,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 };
 
@@ -101,7 +101,7 @@ export const failOutboxJob = async ({ job, leaseToken, error }) => {
             leaseExpiresAt: null,
           },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (exhausted && updated) {

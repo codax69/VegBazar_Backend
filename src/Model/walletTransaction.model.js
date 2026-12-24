@@ -122,7 +122,7 @@ const lockWalletBalance = async (walletId, session, requireActive = false) => {
   const wallet = await mongoose.model("Wallet").findOneAndUpdate(
     filter,
     { $inc: { balanceVersion: 1 } },
-    { new: true, session },
+    { returnDocument: "after", session },
   );
   if (wallet) return;
 
@@ -152,7 +152,7 @@ walletTransactionSchema.methods.reverse = async function (session) {
       const original = await this.constructor.findOneAndUpdate(
         { _id: this._id, type: "debit", status: { $ne: "reversed" } },
         { $set: { status: "reversed" } },
-        { new: true, session: transactionSession },
+        { returnDocument: "after", session: transactionSession },
       );
       if (!original) throw new Error("Transaction already reversed");
 
@@ -293,21 +293,19 @@ walletTransactionSchema.statics.createDebitTransaction = async function (
 };
 
 // Pre-save validation
-walletTransactionSchema.pre("save", function (next) {
+walletTransactionSchema.pre("save", function () {
   // Validate balance calculation
   if (this.type === "credit") {
     const expectedClosing = this.openingBalance + this.amount;
     if (this.closingBalance !== expectedClosing) {
-      return next(new Error("Invalid balance calculation for credit"));
+      throw new Error("Invalid balance calculation for credit");
     }
   } else if (this.type === "debit") {
     const expectedClosing = this.openingBalance - this.amount;
     if (this.closingBalance !== expectedClosing) {
-      return next(new Error("Invalid balance calculation for debit"));
+      throw new Error("Invalid balance calculation for debit");
     }
   }
-
-  next();
 });
 
 // Enable virtuals in JSON

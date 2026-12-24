@@ -84,7 +84,7 @@ const buildOutboxHandlers = () => ({
         cashbackAmount: { $gt: 0 },
       },
       { $set: { cashbackCredited: true, cashbackCreditedAt: new Date() } },
-      { new: false },
+      { returnDocument: "before" },
     );
     if (!order) return { skipped: true };
     let wallet = await Wallet.findByUserId(order.customerInfo);

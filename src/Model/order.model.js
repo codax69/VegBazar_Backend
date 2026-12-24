@@ -399,79 +399,66 @@ orderSchema.virtual("totalSavings").get(function () {
 });
 
 // ===== PRE-SAVE VALIDATION =====
-orderSchema.pre("save", function (next) {
-  try {
-    const areEqual = (a, b, tolerance = 0.02) => Math.abs(a - b) <= tolerance;
+orderSchema.pre("save", function () {
+  const areEqual = (a, b, tolerance = 0.02) => Math.abs(a - b) <= tolerance;
 
-    const calculatedVegTotal = this.selectedVegetables.reduce(
-      (sum, item) => sum + (item.subtotal || 0),
+  const calculatedVegTotal = this.selectedVegetables.reduce(
+    (sum, item) => sum + (item.subtotal || 0),
+    0,
+  );
+
+  if (this.orderType === "custom") {
+    if (!areEqual(this.vegetablesTotal, calculatedVegTotal)) {
+      console.error(
+        `❌ Vegetables total mismatch: Expected ${calculatedVegTotal.toFixed(2)}, got ${this.vegetablesTotal.toFixed(2)}`,
+      );
+      throw new Error(
+        `Vegetables total mismatch. Expected ${calculatedVegTotal.toFixed(2)}, got ${this.vegetablesTotal.toFixed(2)}`,
+      );
+    }
+  }
+
+  if (this.couponDiscount < 0) {
+    throw new Error("Coupon discount cannot be negative");
+  }
+
+  let expectedSubtotal;
+  if (this.orderType === "basket") {
+    expectedSubtotal = Math.max(0, this.basketPrice - this.couponDiscount);
+  } else {
+    expectedSubtotal = Math.max(
       0,
+      this.vegetablesTotal - this.couponDiscount,
     );
+  }
 
-    if (this.orderType === "custom") {
-      if (!areEqual(this.vegetablesTotal, calculatedVegTotal)) {
-        console.error(
-          `❌ Vegetables total mismatch: Expected ${calculatedVegTotal.toFixed(2)}, got ${this.vegetablesTotal.toFixed(2)}`,
-        );
-        return next(
-          new Error(
-            `Vegetables total mismatch. Expected ${calculatedVegTotal.toFixed(2)}, got ${this.vegetablesTotal.toFixed(2)}`,
-          ),
-        );
-      }
-    }
+  if (!areEqual(this.subtotalAfterDiscount, expectedSubtotal)) {
+    console.error(
+      `❌ Subtotal mismatch: Expected ${expectedSubtotal.toFixed(2)}, got ${this.subtotalAfterDiscount.toFixed(2)}`,
+    );
+    throw new Error(
+      `Subtotal after discount mismatch. Expected ${expectedSubtotal.toFixed(2)}, got ${this.subtotalAfterDiscount.toFixed(2)}`,
+    );
+  }
 
-    if (this.couponDiscount < 0) {
-      return next(new Error("Coupon discount cannot be negative"));
-    }
+  const calculatedTotal = this.subtotalAfterDiscount + this.deliveryCharges;
+  if (!areEqual(this.totalAmount, calculatedTotal)) {
+    console.error(
+      `❌ Total amount mismatch: Expected ${calculatedTotal.toFixed(2)}, got ${this.totalAmount.toFixed(2)}`,
+    );
+    throw new Error(
+      `Total amount mismatch. Expected ${calculatedTotal.toFixed(2)}, got ${this.totalAmount.toFixed(2)}`,
+    );
+  }
 
-    let expectedSubtotal;
-    if (this.orderType === "basket") {
-      expectedSubtotal = Math.max(0, this.basketPrice - this.couponDiscount);
-    } else {
-      expectedSubtotal = Math.max(
-        0,
-        this.vegetablesTotal - this.couponDiscount,
-      );
-    }
-
-    if (!areEqual(this.subtotalAfterDiscount, expectedSubtotal)) {
-      console.error(
-        `❌ Subtotal mismatch: Expected ${expectedSubtotal.toFixed(2)}, got ${this.subtotalAfterDiscount.toFixed(2)}`,
-      );
-      return next(
-        new Error(
-          `Subtotal after discount mismatch. Expected ${expectedSubtotal.toFixed(2)}, got ${this.subtotalAfterDiscount.toFixed(2)}`,
-        ),
-      );
-    }
-
-    const calculatedTotal = this.subtotalAfterDiscount + this.deliveryCharges;
-    if (!areEqual(this.totalAmount, calculatedTotal)) {
-      console.error(
-        `❌ Total amount mismatch: Expected ${calculatedTotal.toFixed(2)}, got ${this.totalAmount.toFixed(2)}`,
-      );
-      return next(
-        new Error(
-          `Total amount mismatch. Expected ${calculatedTotal.toFixed(2)}, got ${this.totalAmount.toFixed(2)}`,
-        ),
-      );
-    }
-
-    if (
-      this.finalPayableAmount === undefined ||
-      this.finalPayableAmount === null
-    ) {
-      this.finalPayableAmount = Math.max(
-        0,
-        this.totalAmount - (this.walletCreditUsed || 0),
-      );
-    }
-
-    next();
-  } catch (error) {
-    console.error("❌ Pre-save validation error:", error);
-    next(error);
+  if (
+    this.finalPayableAmount === undefined ||
+    this.finalPayableAmount === null
+  ) {
+    this.finalPayableAmount = Math.max(
+      0,
+      this.totalAmount - (this.walletCreditUsed || 0),
+    );
   }
 });
 

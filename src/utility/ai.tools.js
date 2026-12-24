@@ -264,7 +264,7 @@ export const executePlaceOrder = async (userId, { shippingAddress, paymentMethod
       const updated = await Vegetable.findOneAndUpdate(
         { _id: item.product._id, stockPieces: { $gte: pieces } },
         { $inc: { stockPieces: -pieces } },
-        { new: true },
+        { returnDocument: "after" },
       );
       if (!updated) {
         for (const d of deducted) {
@@ -278,7 +278,7 @@ export const executePlaceOrder = async (userId, { shippingAddress, paymentMethod
       const updated = await Vegetable.findOneAndUpdate(
         { _id: item.product._id, stockKg: { $gte: kg } },
         { $inc: { stockKg: -kg } },
-        { new: true },
+        { returnDocument: "after" },
       );
       if (!updated) {
         for (const d of deducted) {

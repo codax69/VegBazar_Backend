@@ -217,7 +217,7 @@ describe("wallet.controller - getWallet", () => {
     expect(mockFindOneAndUpdate).toHaveBeenCalledWith(
       { userId: "user123" },
       { $setOnInsert: { userId: "user123" } },
-      { new: true, upsert: true, setDefaultsOnInsert: true },
+      { returnDocument: "after", upsert: true, setDefaultsOnInsert: true },
     );
     expect(mockGetCurrentBalance).toHaveBeenCalledWith("wallet123");
     expect(res.status).toHaveBeenCalledWith(200);

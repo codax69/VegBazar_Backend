@@ -83,11 +83,16 @@ describe("ai.controller - chatWithAI", () => {
     expect(sentMessages[1]).toEqual({ role: "user", content: "Suggest healthy vegetables" });
 
     expect(res.status).toHaveBeenCalledWith(200);
-    expect(res.json).toHaveBeenCalledWith({
-      success: true,
-      reply: "Here are some great options: Spinach and Carrots.",
-      actions: [],
-    });
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: 200,
+        success: true,
+        data: {
+          reply: "Here are some great options: Spinach and Carrots.",
+          actions: [],
+        },
+      }),
+    );
   });
 
   it("handles tool calling loop and collects action cards", async () => {
@@ -138,15 +143,32 @@ describe("ai.controller - chatWithAI", () => {
     expect(mockCreateCompletion).toHaveBeenCalledTimes(2);
 
     expect(res.status).toHaveBeenCalledWith(200);
-    expect(res.json).toHaveBeenCalledWith({
-      success: true,
-      reply: "I found Spinach for ₹30/kg.",
-      actions: [
-        {
-          type: "products",
-          items: [{ _id: "v1", name: "Spinach", price: 30, unit: "kg", stock: 10 }],
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: 200,
+        success: true,
+        data: {
+          reply: "I found Spinach for ₹30/kg.",
+          actions: [
+            {
+              type: "products",
+              items: [{ _id: "v1", name: "Spinach", price: 30, unit: "kg", stock: 10 }],
+            },
+          ],
         },
-      ],
-    });
+      }),
+    );
+  });
+
+  it("wraps Groq 401 AuthenticationError into ApiError 503 via asyncHandler", async () => {
+    req.body.messages = [{ role: "user", content: "Hi" }];
+    mockCreateCompletion.mockRejectedValueOnce(
+      Object.assign(new Error("Invalid API Key"), { status: 401 }),
+    );
+    await chatWithAI(req, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    const err = next.mock.calls[0][0];
+    expect(err.statusCode).toBe(503);
+    expect(err.message).toMatch(/invalid or missing API key/i);
   });
 });

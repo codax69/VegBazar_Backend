@@ -76,7 +76,7 @@ describe("coupon.controller - incrementCouponUsage", () => {
       $inc: { usedCount: 1 },
       $push: { usedBy: new mongoose.Types.ObjectId(customerId) },
     });
-    expect(options).toEqual({ new: true, session });
+    expect(options).toEqual({ returnDocument: "after", session });
   });
 
   it("rejects without modifying when atomic filter returns null (usageLimit or perUserLimit exhausted)", async () => {
