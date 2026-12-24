@@ -1,3 +1,11 @@
+# Install pure-JS production deps on BUILDPLATFORM to avoid QEMU arm64 SIGILL under node:22-alpine
+FROM --platform=$BUILDPLATFORM node:22-alpine AS deps
+
+WORKDIR /opt/app
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
+
 FROM node:22-alpine
 
 ENV NODE_ENV=production \
@@ -5,9 +13,8 @@ ENV NODE_ENV=production \
 
 WORKDIR /opt/app
 
+COPY --from=deps --chown=node:node /opt/app/node_modules ./node_modules
 COPY --chown=node:node package.json package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund
-
 COPY --chown=node:node app.js index.js const.js ./
 COPY --chown=node:node config ./config
 COPY --chown=node:node font ./font
