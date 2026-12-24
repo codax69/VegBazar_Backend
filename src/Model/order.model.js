@@ -224,12 +224,10 @@ const orderSchema = new mongoose.Schema(
 
     razorpayOrderId: {
       type: String,
-      default: null,
     },
 
     razorpayPaymentId: {
       type: String,
-      default: null,
     },
 
     // ===== Phase 1B Additive Reliability Fields =====

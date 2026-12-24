@@ -20,6 +20,25 @@ export const ConnectDB = async () => {
     console.log(`✅ MongoDB Connected!`);
     console.log(`Host:     ${conn.connection.host}`);
     console.log(`Database: ${conn.connection.name}`);
+
+    // Auto-migrate stale sparse unique indexes on `orders` (sparse:true still indexes explicit null!)
+    try {
+      const ordersCol = conn.connection.db.collection("orders");
+      const indexes = await ordersCol.indexes();
+      for (const idxName of ["razorpayPaymentId_1", "razorpayOrderId_1"]) {
+        const existing = indexes.find((idx) => idx.name === idxName);
+        if (existing && !existing.partialFilterExpression) {
+          await ordersCol.dropIndex(idxName);
+          console.log(`🔧 Dropped legacy ${idxName} index (missing partialFilterExpression)`);
+        }
+      }
+      const { default: Order } = await import("../Model/order.model.js");
+      await Order.createIndexes();
+    } catch (idxErr) {
+      if (idxErr?.codeName !== "NamespaceNotFound") {
+        console.warn(`⚠️ Index sync check skipped: ${idxErr.message}`);
+      }
+    }
   } catch (error) {
     console.error(`❌ MongoDB Connection Error: ${error.message}`);
 
