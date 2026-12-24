@@ -28,9 +28,9 @@ export const ConnectDB = async () => {
     if (error.name === "MongooseServerSelectionError") {
       console.error(error.message);
     } else if (error.message && error.message.includes("bad auth")) {
-      console.error("👉 Tip: Authentication failed. Verify username and password in DB_URI.");
+      console.error("Tip: Authentication failed. Verify username and password in DB_URI.");
     } else if (error.message && error.message.includes("querySrv")) {
-      console.error("👉 Tip: DNS SRV record lookup failed. Check DNS / network connection.");
+      console.error("Tip: DNS SRV record lookup failed. Check DNS / network connection.");
     }
     process.exit(1);
   }
