@@ -12,13 +12,11 @@ export const ConnectDB = async () => {
     console.error("❌ MongoDB Error: DB_URI is missing in environment variables (.env)");
     process.exit(1);
   }
-
   try {
     const conn = await mongoose.connect(process.env.DB_URI, {
       dbName: process.env.DB_NAME,
       serverSelectionTimeoutMS: 5000,
     });
-
     console.log(`✅ MongoDB Connected!`);
     console.log(`   Host:     ${conn.connection.host}`);
     console.log(`   Database: ${conn.connection.name}`);
