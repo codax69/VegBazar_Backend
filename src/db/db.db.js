@@ -32,7 +32,6 @@ export const ConnectDB = async () => {
     } else if (error.message && error.message.includes("querySrv")) {
       console.error("👉 Tip: DNS SRV record lookup failed. Check DNS / network connection.");
     }
-
     process.exit(1);
   }
 };
