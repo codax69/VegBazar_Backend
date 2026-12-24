@@ -209,6 +209,7 @@ deploy_component() {
   write_release_tag "$RELEASE_FILE" "$TAG_KEY" "$new_tag"
 
   mkdir -p "$APP_DIR/data/invoices" "$APP_DIR/data/uploads" "$APP_DIR/data/reports"
+  chown -R 1000:1000 "$APP_DIR/data" 2>/dev/null || chmod -R a+rwx "$APP_DIR/data" 2>/dev/null || true
 
   echo "Pulling $SERVICE image for commit $new_tag."
   if ! validate_release ||

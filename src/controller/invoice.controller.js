@@ -1,6 +1,7 @@
 import PDFDocument from "pdfkit";
 import { createTransport } from "nodemailer";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import "dotenv/config";
 import { ApiError } from "../utility/ApiError.utility.js";
@@ -808,15 +809,28 @@ const getEmailTransporter = () => {
   return emailTransporter;
 };
 
+const resolveWritableInvoiceDir = () => {
+  const preferredDir = path.join(process.cwd(), "temp");
+  try {
+    if (!fs.existsSync(preferredDir)) {
+      fs.mkdirSync(preferredDir, { recursive: true });
+    }
+    fs.accessSync(preferredDir, fs.constants.W_OK);
+    return preferredDir;
+  } catch {
+    const fallbackDir = path.join(os.tmpdir(), "vegbazar-invoices");
+    if (!fs.existsSync(fallbackDir)) {
+      fs.mkdirSync(fallbackDir, { recursive: true });
+    }
+    return fallbackDir;
+  }
+};
+
 // ================= PDF GENERATION =================
 export const generateInvoicePDF = async (order, options = {}) => {
   const fileName = `invoice-${order.orderId}-${Date.now()}.pdf`;
-  const tempDir = path.join(process.cwd(), "temp");
+  const tempDir = resolveWritableInvoiceDir();
   const filePath = path.join(tempDir, fileName);
-
-  if (!fs.existsSync(tempDir)) {
-    fs.mkdirSync(tempDir, { recursive: true });
-  }
 
   const doc = new PDFDocument({
     size: CONFIG.pageSize,
